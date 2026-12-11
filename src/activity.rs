@@ -210,13 +210,53 @@ pub enum Compression {
     Gzip,
 }
 
+/// Largest activity file we'll read, measured after decompression. Real
+/// activity files are a few MB at most, while a few KB of gzip can expand to
+/// gigabytes.
+pub const MAX_ACTIVITY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Fails with an error, rather than reporting EOF, once more than `remaining`
+/// bytes have been read. A silent EOF would import a truncated activity.
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| std::io::Error::other("activity file too large"))?;
+        Ok(n)
+    }
+}
+
 pub fn read<R>(rdr: R, kind: MediaType, comp: Compression) -> Result<Option<RawActivity>>
 where
     R: Read + 'static,
 {
-    let mut reader: BufReader<Box<dyn Read>> = BufReader::new(match comp {
+    read_limited(rdr, kind, comp, MAX_ACTIVITY_BYTES)
+}
+
+fn read_limited<R>(
+    rdr: R,
+    kind: MediaType,
+    comp: Compression,
+    max_bytes: u64,
+) -> Result<Option<RawActivity>>
+where
+    R: Read + 'static,
+{
+    let decompressed: Box<dyn Read> = match comp {
         Compression::None => Box::new(rdr),
         Compression::Gzip => Box::new(GzDecoder::new(rdr)),
+    };
+
+    let mut reader = BufReader::new(LimitedReader {
+        inner: decompressed,
+        remaining: max_bytes,
     });
 
     match kind {
@@ -1006,5 +1046,35 @@ mod tests {
 
         assert_eq!(first, second, "re-upsert should reuse the activity id");
         assert_eq!(tiles, count_tiles(&conn), "stale tiles should be replaced");
+    }
+
+    #[test]
+    fn test_read_bounds_decompressed_size() {
+        use std::io::Write;
+
+        // 1MB of whitespace (valid ahead of an XML root) in a few KB of gzip.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![b' '; 1024 * 1024]).unwrap();
+        let bomb = gz.finish().unwrap();
+        assert!(bomb.len() < 32 * 1024, "{}", bomb.len());
+
+        let read_bomb = |kind| {
+            let rdr = std::io::Cursor::new(bomb.clone());
+            read_limited(rdr, kind, Compression::Gzip, 64 * 1024)
+        };
+
+        let err = read_bomb(MediaType::Fit).err().expect("should be rejected");
+        assert!(format!("{err:?}").contains("too large"), "{err:?}");
+
+        // The XML parsers wrap the read error in their own, so only check that
+        // they stop.
+        assert!(read_bomb(MediaType::Tcx).is_err());
+        assert!(read_bomb(MediaType::Gpx).is_err());
+
+        // Files under the limit are unaffected.
+        let file = File::open("tests/fixtures/activities/sample.fit").unwrap();
+        let limit = file.metadata().unwrap().len();
+        let activity = read_limited(file, MediaType::Fit, Compression::None, limit);
+        assert!(activity.unwrap().is_some());
     }
 }
