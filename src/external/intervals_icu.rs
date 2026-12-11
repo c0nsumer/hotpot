@@ -355,6 +355,12 @@ mod tests {
         assert_eq!(props["activity_gear"], json!("Road bike"));
         assert_eq!(props["gear_id"], json!("b12310355"));
         assert_eq!(props["icu_ftp"], json!(275)); // passthrough
+
+        // Stored under the canonical name, with the original kept.
+        let mut props = props;
+        crate::activity_type::apply(&mut props);
+        assert_eq!(props["activity_type"], json!("cycling"));
+        assert_eq!(props["source_activity_type"], json!("Ride"));
     }
 
     #[test]

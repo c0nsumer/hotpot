@@ -48,18 +48,93 @@ CREATE TABLE IF NOT EXISTS strava_tokens (
 );
 ";
 
-const MIGRATIONS: [&str; 3] = [
+/// One step in bringing an existing database up to date.
+enum Migration {
+    /// A batch of SQL statements.
+    Sql(&'static str),
+    /// For changes which need logic that lives in Rust. Runs in the same
+    /// transaction as the SQL ones.
+    Func(&'static str, fn(&rusqlite::Connection) -> Result<()>),
+}
+
+const MIGRATIONS: [Migration; 4] = [
     // Keep track of when activities are added to the DB separately from when
     // they occurred.
-    "ALTER TABLE activities ADD COLUMN created_at TEXT;",
+    Migration::Sql("ALTER TABLE activities ADD COLUMN created_at TEXT;"),
     // JSONB requires less parsing, so is significantly faster for unindexed
     // lookups (as with our property filters). Requires sqlite 3.45.0+
     // (2024-01-15)
-    "UPDATE activities SET properties = jsonb(properties);",
+    Migration::Sql("UPDATE activities SET properties = jsonb(properties);"),
     // Previous index wasn't covering, which required additional lookups for
     // tile data queries.
-    "DROP INDEX IF EXISTS activity_tiles_zxy;",
+    Migration::Sql("DROP INDEX IF EXISTS activity_tiles_zxy;"),
+    // Activity types used to be stored however each source spelled them, and
+    // not at all for FIT files.
+    Migration::Func("normalize_activity_types", normalize_activity_types),
 ];
+
+/// Give every stored activity its canonical `activity_type`, the same way
+/// `activity::upsert` does for new ones (see `activity_type::changes`).
+///
+/// Changes nothing when run again, so it can be appended to `MIGRATIONS` a
+/// second time to pick up spellings added to the table since.
+fn normalize_activity_types(conn: &rusqlite::Connection) -> Result<()> {
+    use crate::activity_type::{TypeFields, changes};
+
+    // `->>` gives SQL NULL for a missing key and for JSON null alike. Rows
+    // with an `activity_type` which isn't a string are left alone.
+    let mut select = conn.prepare(
+        "        SELECT id
+             , properties ->> 'activity_type'
+             , iif(json_type(properties, '$.sport_type') = 'text', properties ->> 'sport_type', NULL)
+             , iif(json_type(properties, '$.sport') = 'text', properties ->> 'sport', NULL)
+             , iif(json_type(properties, '$.sub_sport') = 'text', properties ->> 'sub_sport', NULL)
+             , json_type(properties, '$.virtual') = 'true'
+        FROM activities
+        WHERE CASE
+            WHEN NOT json_valid(properties, 6) THEN false
+            WHEN json_type(properties) != 'object' THEN false
+            ELSE coalesce(json_type(properties, '$.activity_type'), 'text') = 'text'
+        END",
+    )?;
+
+    // Collect first, so that rows aren't rewritten underneath the scan.
+    let mut patches = vec![];
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = |i| row.get::<_, Option<String>>(i);
+        let (activity_type, sport_type, sport, sub_sport) =
+            (text(1)?, text(2)?, text(3)?, text(4)?);
+
+        let changes = changes(TypeFields {
+            activity_type: activity_type.as_deref(),
+            sport_type: sport_type.as_deref(),
+            sport: sport.as_deref(),
+            sub_sport: sub_sport.as_deref(),
+            is_virtual: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
+        });
+        if changes.is_empty() {
+            continue;
+        }
+
+        // A JSON merge patch: sets these keys, leaves the rest as they are.
+        let patch: serde_json::Map<String, serde_json::Value> = changes
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+        patches.push((row.get::<_, i64>(0)?, serde_json::to_string(&patch)?));
+    }
+
+    let mut update =
+        conn.prepare("UPDATE activities SET properties = jsonb_patch(properties, ?) WHERE id = ?")?;
+    for (id, patch) in &patches {
+        update.execute(params![patch, id])?;
+    }
+
+    let updated = patches.len();
+    tracing::info!(updated, "normalized activity types");
+    Ok(())
+}
 
 pub struct Database {
     pool: r2d2::Pool<SqliteConnectionManager>,
@@ -146,9 +221,17 @@ fn apply_schema(conn: &mut rusqlite::Connection) -> Result<()> {
 
     let version: usize = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version < MIGRATIONS.len() {
-        for sql in MIGRATIONS.iter().skip(version) {
-            tracing::info!("applying migration: `{}`", sql);
-            tx.execute_batch(sql)?;
+        for migration in MIGRATIONS.iter().skip(version) {
+            match migration {
+                Migration::Sql(sql) => {
+                    tracing::info!("applying migration: `{}`", sql);
+                    tx.execute_batch(sql)?;
+                }
+                Migration::Func(name, func) => {
+                    tracing::info!("applying migration: `{}`", name);
+                    func(&tx)?;
+                }
+            }
         }
 
         tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
@@ -447,5 +530,311 @@ impl Database {
         }
 
         Ok(properties)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// Schema version before the `normalize_activity_types` migration.
+    const PREVIOUS_VERSION: usize = 3;
+
+    fn insert(conn: &rusqlite::Connection, file: &str, properties: &Value) {
+        conn.execute(
+            "INSERT INTO activities (file, properties) VALUES (?, jsonb(?))",
+            params![file, properties.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn properties(conn: &rusqlite::Connection, file: &str) -> Value {
+        let text: String = conn
+            .query_row(
+                "SELECT json(properties) FROM activities WHERE file = ?",
+                params![file],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Every row as stored, byte for byte.
+    fn dump(conn: &rusqlite::Connection) -> Vec<(String, Vec<u8>)> {
+        let mut stmt = conn
+            .prepare("SELECT file, CAST(properties AS BLOB) FROM activities ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn version(conn: &rusqlite::Connection) -> usize {
+        conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A database as an older hotpot left it: at the previous schema
+    /// version, holding these rows.
+    fn old_database(rows: &[(&str, Value)]) -> rusqlite::Connection {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply_schema(&mut conn).unwrap();
+        for (file, props) in rows {
+            insert(&conn, file, props);
+        }
+        conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_normalize_migration_is_last() {
+        assert_eq!(MIGRATIONS.len(), PREVIOUS_VERSION + 1);
+        assert!(matches!(
+            MIGRATIONS.last(),
+            Some(Migration::Func("normalize_activity_types", _))
+        ));
+    }
+
+    #[test]
+    fn test_migration_normalizes_activity_types() {
+        let rows = [
+            // (file, before, after)
+            // FIT imports: a sport, and no type.
+            (
+                "fit-cycling",
+                json!({"sport": "cycling", "total_distance": 12.5}),
+                json!({"sport": "cycling", "total_distance": 12.5, "activity_type": "cycling"}),
+            ),
+            (
+                "fit-walking",
+                json!({"sport": "walking", "sport_profile_name": "Walk"}),
+                json!({"sport": "walking", "sport_profile_name": "Walk", "activity_type": "walking"}),
+            ),
+            (
+                "fit-mtb",
+                json!({"sport": "cycling", "sub_sport": "mountain"}),
+                json!({"sport": "cycling", "sub_sport": "mountain", "activity_type": "mountain_biking"}),
+            ),
+            (
+                "fit-generic",
+                json!({"sport": "generic"}),
+                json!({"sport": "generic"}),
+            ),
+            (
+                "fit-numeric-sport",
+                json!({"sport": 2}),
+                json!({"sport": 2}),
+            ),
+            // Old spellings, from each source.
+            (
+                "strava",
+                json!({"activity_type": "Ride", "sport_type": "GravelRide"}),
+                json!({
+                    "activity_type": "gravel_cycling",
+                    "source_activity_type": "Ride",
+                    "sport_type": "GravelRide"
+                }),
+            ),
+            (
+                "intervals",
+                json!({"activity_type": "Run", "sport": "running"}),
+                json!({"activity_type": "running", "source_activity_type": "Run", "sport": "running"}),
+            ),
+            (
+                "rubitrack",
+                json!({"activity_type": "E-Mountain Biking"}),
+                json!({
+                    "activity_type": "e_mountain_biking",
+                    "source_activity_type": "E-Mountain Biking"
+                }),
+            ),
+            (
+                "virtual",
+                json!({"activity_type": "indoor_cycling"}),
+                json!({
+                    "activity_type": "cycling",
+                    "source_activity_type": "indoor_cycling",
+                    "virtual": true
+                }),
+            ),
+            // Already canonical.
+            (
+                "garmin",
+                json!({"activity_type": "cycling"}),
+                json!({"activity_type": "cycling"}),
+            ),
+            // Unknown custom values.
+            (
+                "custom",
+                json!({"activity_type": "Dog Walking"}),
+                json!({"activity_type": "Dog Walking"}),
+            ),
+            (
+                "custom-over-sport",
+                json!({"activity_type": "Racing", "sport": "cycling"}),
+                json!({"activity_type": "Racing", "sport": "cycling"}),
+            ),
+            // Neither property, and nothing at all.
+            ("neither", json!({"gear": "bike"}), json!({"gear": "bike"})),
+            ("empty", json!({}), json!({})),
+            // Types which aren't strings are left alone.
+            (
+                "null-type",
+                json!({"activity_type": null, "sport": "cycling"}),
+                json!({"activity_type": null, "sport": "cycling"}),
+            ),
+            (
+                "number-type",
+                json!({"activity_type": 5, "sport": "cycling"}),
+                json!({"activity_type": 5, "sport": "cycling"}),
+            ),
+            (
+                "blank-type",
+                json!({"activity_type": "", "sport": "hiking"}),
+                json!({"activity_type": "hiking", "sport": "hiking"}),
+            ),
+            // Awkward text survives the round trip.
+            (
+                "quotes",
+                json!({"activity_type": "it's \"fun\" \\ 🚲", "n'ame": "x"}),
+                json!({"activity_type": "it's \"fun\" \\ 🚲", "n'ame": "x"}),
+            ),
+            (
+                "big-numbers",
+                json!({"activity_type": "Hike", "id": 9007199254740993u64, "f": 0.1}),
+                json!({
+                    "activity_type": "hiking",
+                    "source_activity_type": "Hike",
+                    "id": 9007199254740993u64,
+                    "f": 0.1
+                }),
+            ),
+        ];
+
+        let before: Vec<_> = rows.iter().map(|(f, b, _)| (*f, b.clone())).collect();
+        let mut conn = old_database(&before);
+
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        for (file, _, after) in &rows {
+            assert_eq!(&properties(&conn, file), after, "{file}");
+        }
+
+        // Still JSONB, as the import writes it.
+        let not_jsonb: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM activities WHERE typeof(properties) != 'blob'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(not_jsonb, 0);
+
+        // Starting up again changes nothing...
+        let migrated = dump(&conn);
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(dump(&conn), migrated);
+
+        // ...and nor does the migration itself, if it were to run again.
+        conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
+            .unwrap();
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(dump(&conn), migrated);
+        assert_eq!(version(&conn), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn test_migration_survives_odd_properties() {
+        let mut conn = old_database(&[("ok", json!({"sport": "hiking"}))]);
+
+        // Rows written by hand, or by very old versions: JSON as text, the
+        // column default, values which aren't objects, and plain garbage.
+        for (file, sql) in [
+            ("text", r#"'{"activity_type": "Ride"}'"#),
+            ("text-empty", "'{}'"),
+            ("array", "jsonb('[1, 2]')"),
+            ("string", "jsonb('\"Ride\"')"),
+            ("garbage-text", "'not json'"),
+            ("garbage-blob", "x'ff00ff'"),
+            ("empty-text", "''"),
+        ] {
+            conn.execute(
+                &format!("INSERT INTO activities (file, properties) VALUES (?, {sql})"),
+                params![file],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO activities (file) VALUES ('default')", [])
+            .unwrap();
+        let before = dump(&conn);
+
+        apply_schema(&mut conn).unwrap();
+        let after = dump(&conn);
+
+        assert_eq!(properties(&conn, "ok")["activity_type"], "hiking");
+        assert_eq!(
+            properties(&conn, "text"),
+            json!({"activity_type": "cycling", "source_activity_type": "Ride"})
+        );
+        for (i, (file, props)) in after.iter().enumerate() {
+            if !["ok", "text"].contains(&file.as_str()) {
+                assert_eq!(props, &before[i].1, "{file} should be untouched");
+            }
+        }
+    }
+
+    #[test]
+    fn test_migration_on_file_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+
+        {
+            let db = Database::new(&path).unwrap();
+            let conn = db.connection().unwrap();
+            for i in 0..3000 {
+                let props = match i % 3 {
+                    0 => json!({"sport": "cycling", "n": i}),
+                    1 => json!({"activity_type": "Biking", "n": i}),
+                    _ => json!({"n": i}),
+                };
+                insert(&conn, &format!("file-{i}"), &props);
+            }
+            conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
+                .unwrap();
+        }
+
+        let count = |db: &Database, filter: &str| {
+            let filter = ActivityFilter::new(None, None, Some(filter.parse().unwrap()));
+            db.activity_count(&filter).unwrap()
+        };
+
+        // Opening it is all it takes, even for a read-only command.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(version(&db.connection().unwrap()), MIGRATIONS.len());
+        assert_eq!(count(&db, "activity_type = cycling"), 2000);
+        assert_eq!(
+            count(&db, "activity_type in [cycling, mountain_biking]"),
+            2000
+        );
+        assert_eq!(count(&db, "source_activity_type = Biking"), 1000);
+        assert_eq!(count(&db, "activity_type = Biking"), 0);
+        assert_eq!(count(&db, "has? activity_type"), 2000);
+        assert_eq!(count(&db, "!(has? activity_type)"), 1000);
+
+        let migrated = dump(&db.connection().unwrap());
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(dump(&db.connection().unwrap()), migrated);
+    }
+
+    #[test]
+    fn test_new_database_is_fully_migrated() {
+        let db = Database::memory().unwrap();
+        assert_eq!(version(&db.connection().unwrap()), MIGRATIONS.len());
     }
 }

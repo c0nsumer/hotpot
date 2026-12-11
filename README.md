@@ -166,7 +166,7 @@ elevation_gain > 1000
 "Average Temperature" < 5
 
 # Match multiple values
-activity_type in [ride, "gravel ride"]
+activity_type in [cycling, gravel_cycling]
 
 # Pattern matching (% is wildcard, as with SQL's `LIKE`)
 name like "Morning%"
@@ -196,6 +196,30 @@ data for all activities, regardless of how they were imported:
 | `max_elevation`  | meters  | Highest elevation           |
 | `average_speed`  | km/h    | Average speed while moving  |
 | `max_speed`      | km/h    | Maximum instantaneous speed |
+
+These are set from what the source says about the activity, when it says
+anything:
+
+| Property               | Description                                                            |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `activity_type`        | What kind of activity it was, eg: `cycling`, `trail_running`, `hiking` |
+| `source_activity_type` | The source's own spelling, if `activity_type` replaced it              |
+| `virtual`              | `true` for a virtual or indoor activity                                |
+
+Each source spells activity types its own way (`Ride`, `Biking`, `cycling`), so
+hotpot stores the ones it knows under one name. For FIT files the type comes
+from the `sport` and `sub_sport` fields. A type hotpot doesn't know (eg: "Dog
+Walking") is stored as it is. The list of names is in `src/activity_type.rs`.
+
+To set the type yourself for everything in one import, use `--activity-type`:
+
+```bash
+hotpot import path/to/races/ --activity-type racing
+```
+
+Virtual and indoor activities are skipped on import. To import them anyway, use
+`import --keep-virtual`. Use the filter `virtual != true` to leave them out of
+a heatmap again.
 
 ### Privacy
 

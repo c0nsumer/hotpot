@@ -662,7 +662,7 @@ async fn upload_activity(
 
         // A GPX file can hold several tracks, each stored as its own activity.
         let mut added = 0;
-        for (index, activity) in activity::read_all(reader, media_type, comp).enumerate() {
+        for (index, activity) in activity::read_all(reader, media_type, comp, false).enumerate() {
             let activity = match activity {
                 Ok(Some(activity)) => activity,
                 Ok(None) => continue,
