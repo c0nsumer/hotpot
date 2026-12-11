@@ -532,14 +532,15 @@ async fn render_tile(
         return StatusCode::NOT_FOUND.into_response();
     }
 
+    let tile = Tile { x, y: y_param.y, z };
+    if !tile.is_valid() {
+        return (StatusCode::BAD_REQUEST, "tile out of bounds").into_response();
+    }
+
     blocking_response(move || {
         let etag = match check_etag(&db, &headers) {
             Ok(etag) => etag,
             Err(status) => return status.into_response(),
-        };
-
-        let Some(tile) = Tile::checked(x, y_param.y, z) else {
-            return StatusCode::NOT_FOUND.into_response();
         };
 
         let gradient = match style.gradient() {
@@ -657,20 +658,19 @@ async fn upload_activity(
     }
 
     let mut any_added = false;
+    let mut have_file = false;
 
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(err) => {
-                tracing::warn!("invalid multipart upload: {}", err);
-                return (err.status(), "invalid multipart body");
-            }
+            Err(err) => return (err.status(), "invalid multipart request"),
         };
 
         if field.name() != Some("file") {
             continue;
         }
+        have_file = true;
 
         let file_name = match field.file_name() {
             Some(f) => f.to_string(),
@@ -692,7 +692,7 @@ async fn upload_activity(
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::warn!("failed to read uploaded file: {}", err);
-                return (err.status(), "invalid multipart body");
+                return (err.status(), "invalid multipart request");
             }
         };
         let reader = Cursor::new(bytes);
@@ -735,6 +735,10 @@ async fn upload_activity(
             return (StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file");
         }
         any_added |= added > 0;
+    }
+
+    if !have_file {
+        return (StatusCode::BAD_REQUEST, "no file");
     }
 
     // A file which is already here under another name isn't an error: what
@@ -982,7 +986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_out_of_range_tile_is_not_found() {
+    async fn test_out_of_range_tile_is_rejected() {
         let router = Config {
             cors: false,
             upload_token: None,
@@ -1002,14 +1006,14 @@ mod tests {
         // `(uri, expected status)`. Stored zoom levels stop at 16.
         let cases = [
             ("/tile/2/3/3", StatusCode::NO_CONTENT),
-            ("/tile/2/4/0", StatusCode::NOT_FOUND),
-            ("/tile/2/0/4", StatusCode::NOT_FOUND),
-            ("/tile/0/1/0", StatusCode::NOT_FOUND),
-            ("/tile/16/4294967295/4294967295", StatusCode::NOT_FOUND),
+            ("/tile/2/4/0", StatusCode::BAD_REQUEST),
+            ("/tile/2/0/4", StatusCode::BAD_REQUEST),
+            ("/tile/0/1/0", StatusCode::BAD_REQUEST),
+            ("/tile/16/4294967295/4294967295", StatusCode::BAD_REQUEST),
             ("/tile/17/0/0", StatusCode::NOT_FOUND),
             ("/tile/255/0/0", StatusCode::NOT_FOUND),
             ("/tile/2/0/0@2x", StatusCode::NO_CONTENT),
-            ("/tile/2/0/4@2x", StatusCode::NOT_FOUND),
+            ("/tile/2/0/4@2x", StatusCode::BAD_REQUEST),
             ("/tile/2/0/0@3x", StatusCode::BAD_REQUEST),
             ("/tile/2/0/-1", StatusCode::BAD_REQUEST),
             ("/tile/256/0/0", StatusCode::BAD_REQUEST),
@@ -1263,5 +1267,52 @@ mod tests {
             upload(&router, "d.gpx", "<gpx></gpx>").await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    #[tokio::test]
+    async fn test_upload_malformed() {
+        let router: Router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: false,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: true,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(Database::memory().expect("db create"))
+        .unwrap();
+
+        let oversized_file = format!(
+            "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.gpx\"\r\n\r\n{}\r\n--XX--\r\n",
+            "x".repeat(16 * 1024 * 1024)
+        );
+        let cases = [
+            (
+                "--XX\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--XX--\r\n".to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.gpx\"\r\n\r\npartial".to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (oversized_file, StatusCode::PAYLOAD_TOO_LARGE),
+        ];
+
+        for (body, expected_status) in cases {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/upload")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XX")
+                .body(Body::from(body))
+                .expect("upload request");
+
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected_status);
+        }
     }
 }

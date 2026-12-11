@@ -352,18 +352,14 @@ impl LngLat {
 
 impl Tile {
     pub fn new(x: u32, y: u32, z: u8) -> Self {
-        let num_tiles = 1u32 << z;
-        debug_assert!(x < num_tiles);
-        debug_assert!(y < num_tiles);
-
-        Self { x, y, z }
+        let tile = Self { x, y, z };
+        debug_assert!(tile.is_valid());
+        tile
     }
 
-    /// Build a tile from untrusted input, returning `None` unless it's within
-    /// the `2^z` by `2^z` grid.
-    pub fn checked(x: u32, y: u32, z: u8) -> Option<Self> {
-        let num_tiles = 1u32.checked_shl(z.into())?;
-        (x < num_tiles && y < num_tiles).then_some(Self { x, y, z })
+    pub fn is_valid(&self) -> bool {
+        1u32.checked_shl(self.z.into())
+            .is_some_and(|num_tiles| self.x < num_tiles && self.y < num_tiles)
     }
 
     pub fn xy_bounds(&self) -> BBox {
@@ -422,8 +418,12 @@ impl FromStr for Tile {
         let z = parts[0].parse::<u8>().map_err(|_| "invalid z")?;
         let x = parts[1].parse::<u32>().map_err(|_| "invalid x")?;
         let y = parts[2].parse::<u32>().map_err(|_| "invalid y")?;
+        let tile = Tile { x, y, z };
+        if !tile.is_valid() {
+            return Err("tile out of bounds");
+        }
 
-        Tile::checked(x, y, z).ok_or("tile out of range for zoom level")
+        Ok(tile)
     }
 }
 
@@ -513,24 +513,18 @@ mod tests {
     }
 
     #[test]
-    fn test_out_of_range_tiles_are_rejected() {
-        assert_eq!(Tile::checked(0, 0, 0), Some(Tile::new(0, 0, 0)));
-        assert_eq!(
-            Tile::checked(1023, 1023, 10),
-            Some(Tile::new(1023, 1023, 10))
-        );
-        assert!(Tile::checked(u32::MAX, u32::MAX, 31).is_none());
+    fn test_tile_bounds_validation() {
+        for valid in ["0/0/0", "3/7/7", "16/65535/65535", "31/2147483647/0"] {
+            assert!(valid.parse::<Tile>().is_ok(), "{valid}");
+        }
 
-        assert!(Tile::checked(1, 0, 0).is_none());
-        assert!(Tile::checked(0, 1024, 10).is_none());
-        assert!(Tile::checked(u32::MAX, 0, 10).is_none());
-        // `1 << z` overflows from here on
-        assert!(Tile::checked(0, 0, 32).is_none());
-        assert!(Tile::checked(0, 0, 255).is_none());
-
-        assert!("10/1023/1023".parse::<Tile>().is_ok());
-        assert!("10/1024/0".parse::<Tile>().is_err());
-        assert!("40/0/0".parse::<Tile>().is_err());
+        for invalid in ["0/1/0", "0/0/1", "3/8/0", "3/0/8", "32/0/0", "255/0/0"] {
+            assert_eq!(
+                invalid.parse::<Tile>(),
+                Err("tile out of bounds"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

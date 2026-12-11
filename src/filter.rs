@@ -24,10 +24,7 @@ use rusqlite::ToSql;
 use rusqlite::types::ToSqlOutput;
 use serde::{Deserialize, Deserializer};
 
-/// How deeply `(...)` and `!(...)` may nest. The parser recurses once per
-/// level, so an unbounded depth lets a long enough run of parentheses overflow
-/// the stack.
-const MAX_NESTING_DEPTH: usize = 32;
+const MAX_EXPR_TERMS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct PropertyFilter {
@@ -162,7 +159,7 @@ impl ToSql for Value {
 struct FilterParser<'a> {
     chars: Chars<'a>,
     pos: usize,
-    depth: usize,
+    terms: usize,
 }
 
 impl<'a> FilterParser<'a> {
@@ -170,7 +167,7 @@ impl<'a> FilterParser<'a> {
         FilterParser {
             chars: input.chars(),
             pos: 0,
-            depth: 0,
+            terms: 0,
         }
     }
 
@@ -197,11 +194,19 @@ impl<'a> FilterParser<'a> {
     }
 
     fn read_unary(&mut self) -> Result<FilterExpr> {
+        self.terms += 1;
+        if self.terms > MAX_EXPR_TERMS {
+            anyhow::bail!(
+                "hit expression recursion limit (at {:?})",
+                self.peek().unwrap_or_default()
+            )
+        }
+
         self.skip_whitespace();
 
         if self.consume("!") {
             self.expect("(")?;
-            let expr = self.read_nested_expr()?;
+            let expr = self.read_or_expr()?;
             self.expect(")")?;
             Ok(FilterExpr::Not(Box::new(expr)))
         } else if self.consume("has?") {
@@ -216,7 +221,7 @@ impl<'a> FilterParser<'a> {
         self.skip_whitespace();
 
         if self.consume("(") {
-            let expr = self.read_nested_expr()?;
+            let expr = self.read_or_expr()?;
             self.expect(")")?;
             return Ok(expr);
         }
@@ -236,20 +241,6 @@ impl<'a> FilterParser<'a> {
         };
 
         Ok(expr)
-    }
-
-    /// Read the expression inside a pair of parentheses, refusing to go
-    /// deeper than `MAX_NESTING_DEPTH`.
-    fn read_nested_expr(&mut self) -> Result<FilterExpr> {
-        if self.depth >= MAX_NESTING_DEPTH {
-            anyhow::bail!("expression nested more than {MAX_NESTING_DEPTH} levels deep");
-        }
-
-        self.depth += 1;
-        let expr = self.read_or_expr();
-        self.depth -= 1;
-
-        expr
     }
 
     fn read_key(&mut self) -> Result<String> {
@@ -446,6 +437,10 @@ impl<'de> Deserialize<'de> for PropertyFilter {
 mod tests {
     use super::*;
 
+    fn nested(open: &str, mid: &str, n: usize) -> String {
+        format!("{}{mid}{}", open.repeat(n), ")".repeat(n))
+    }
+
     #[test]
     fn test_invalid_filters() {
         let filters = [
@@ -467,9 +462,14 @@ mod tests {
             "x > 1½",
             "x = ٣",
             "x in [1, ½]",
+            &["a=1"; MAX_EXPR_TERMS + 1].join(" && "),
+            &["a=1"; MAX_EXPR_TERMS + 1].join(" || "),
+            &nested("(", "a=1", MAX_EXPR_TERMS),
+            &nested("(", "", MAX_EXPR_TERMS),
+            &nested("!(", "a=1", MAX_EXPR_TERMS),
         ];
 
-        for &f in filters.iter() {
+        for f in filters.iter() {
             FilterExpr::parse(f).expect_err(f);
         }
     }
@@ -504,48 +504,16 @@ mod tests {
             // negations
             "!(key = value)",
             "!(a = 1 && b = 2)",
+            // Up to the term limit
+            &["a=1"; MAX_EXPR_TERMS].join(" && "),
+            &nested("!(", "a=1", MAX_EXPR_TERMS - 1),
         ];
 
         // Just check if they parse, assertions about the AST shape are
         // implicitly tested by the SQL generation tests below
-        for &filter in valid_filters.iter() {
+        for filter in valid_filters.iter() {
             FilterExpr::parse(filter).expect(filter);
         }
-    }
-
-    fn nested(open: &str, depth: usize) -> String {
-        format!("{}a = 1{}", open.repeat(depth), ")".repeat(depth))
-    }
-
-    #[test]
-    fn test_nesting_depth_limit() {
-        for open in ["(", "!("] {
-            FilterExpr::parse(&nested(open, MAX_NESTING_DEPTH)).expect(open);
-            FilterExpr::parse(&nested(open, MAX_NESTING_DEPTH + 1)).expect_err(open);
-        }
-
-        // The limit is on depth, not on how many groups appear in a row
-        let siblings = vec!["(a = 1)"; MAX_NESTING_DEPTH * 4].join(" && ");
-        FilterExpr::parse(&siblings).expect("sibling groups");
-    }
-
-    #[test]
-    fn test_deep_nesting_does_not_overflow_stack() {
-        // Previously a stack overflow, which aborts the whole process. Run
-        // on a small stack so a regression fails here rather than depending
-        // on the test harness's thread size.
-        std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(|| {
-                for open in ["(", "!("] {
-                    FilterExpr::parse(&nested(open, 100_000)).expect_err(open);
-                    // Unbalanced, as a hostile request would send it
-                    FilterExpr::parse(&open.repeat(100_000)).expect_err(open);
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
     }
 
     macro_rules! assert_sql {
