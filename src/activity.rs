@@ -585,12 +585,13 @@ fn parse_tcx<R: Read>(reader: &mut BufReader<R>) -> Result<Option<RawActivity>> 
 pub fn get_file_type(file_name: &str) -> Option<(MediaType, Compression)> {
     let mut exts = file_name.rsplit('.');
 
+    // Devices and exports often write upper case extensions (`ACTIVITY.FIT`).
     let (comp, ext) = match exts.next()? {
-        "gz" => (Compression::Gzip, exts.next()?),
+        ext if ext.eq_ignore_ascii_case("gz") => (Compression::Gzip, exts.next()?),
         ext => (Compression::None, ext),
     };
 
-    match ext {
+    match ext.to_ascii_lowercase().as_str() {
         "gpx" => Some((MediaType::Gpx, comp)),
         "fit" => Some((MediaType::Fit, comp)),
         "tcx" => Some((MediaType::Tcx, comp)),
@@ -980,6 +981,28 @@ pub fn import_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_get_file_type_ignores_case() {
+        for (name, gzipped) in [
+            ("ride.fit", false),
+            ("RIDE.FIT", false),
+            ("Ride.Gpx", false),
+            ("ride.TCX", false),
+            ("ride.FIT.gz", true),
+            ("RIDE.GPX.GZ", true),
+        ] {
+            let (_, comp) = get_file_type(name).expect(name);
+            assert_eq!(matches!(comp, Compression::Gzip), gzipped, "{name}");
+        }
+
+        assert!(matches!(
+            get_file_type("RIDE.FIT"),
+            Some((MediaType::Fit, Compression::None))
+        ));
+        assert!(get_file_type("ride.txt").is_none());
+        assert!(get_file_type("ride.gz").is_none());
+    }
 
     fn test_activity(coords: Vec<(f64, f64)>) -> RawActivity {
         RawActivity {
