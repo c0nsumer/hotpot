@@ -21,6 +21,7 @@ use walkdir::WalkDir;
 use crate::activity_type;
 use crate::db;
 use crate::db::{Config, Database, encode_line};
+use crate::dedup;
 use crate::file::gpx::GpxTracks;
 use crate::tile::{BBox, LngLat, Tile, WebMercator};
 use crate::track_stats::{TrackPoint, TrackStats};
@@ -547,13 +548,14 @@ pub fn upsert(
 
     let activity_id: i64 = tx.query_row(
         "\
-        INSERT INTO activities (file, title, start_time, properties, created_at) \
-        VALUES (?, ?, ?, JSONB(?), ?) \
+        INSERT INTO activities (file, title, start_time, properties, created_at, content_hash) \
+        VALUES (?, ?, ?, JSONB(?), ?, ?) \
         ON CONFLICT (file) DO UPDATE SET \
             title = excluded.title \
             , start_time = excluded.start_time \
             , properties = excluded.properties \
             , created_at = excluded.created_at \
+            , content_hash = excluded.content_hash \
         RETURNING id",
         params![
             name,
@@ -562,6 +564,9 @@ pub fn upsert(
             activity.start_time.map(|t| t.to_offset(UtcOffset::UTC)),
             serde_json::to_string(&activity.properties)?,
             OffsetDateTime::now_utc(),
+            // From the points as parsed, so it's the same whatever the
+            // trim distance and zoom levels are.
+            dedup::content_hash(&activity.tracks),
         ],
         |row| row.get(0),
     )?;

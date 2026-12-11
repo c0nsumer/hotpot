@@ -57,7 +57,7 @@ enum Migration {
     Func(&'static str, fn(&rusqlite::Connection) -> Result<()>),
 }
 
-const MIGRATIONS: [Migration; 4] = [
+const MIGRATIONS: [Migration; 5] = [
     // Keep track of when activities are added to the DB separately from when
     // they occurred.
     Migration::Sql("ALTER TABLE activities ADD COLUMN created_at TEXT;"),
@@ -71,6 +71,13 @@ const MIGRATIONS: [Migration; 4] = [
     // Activity types used to be stored however each source spelled them, and
     // not at all for FIT files.
     Migration::Func("normalize_activity_types", normalize_activity_types),
+    // A hash of each activity's points, to spot the same activity under
+    // another key (see `dedup::content_hash`). Rows which were stored before
+    // this have none, and can't be given one: the points aren't kept.
+    Migration::Sql(
+        "ALTER TABLE activities ADD COLUMN content_hash TEXT; \
+         CREATE INDEX activities_content_hash ON activities (content_hash);",
+    ),
 ];
 
 /// Give every stored activity its canonical `activity_type`, the same way
@@ -542,6 +549,9 @@ mod tests {
     /// Schema version before the `normalize_activity_types` migration.
     const PREVIOUS_VERSION: usize = 3;
 
+    /// Schema version before the `content_hash` migration.
+    const HASH_VERSION: usize = 4;
+
     fn insert(conn: &rusqlite::Connection, file: &str, properties: &Value) {
         conn.execute(
             "INSERT INTO activities (file, properties) VALUES (?, jsonb(?))",
@@ -577,26 +587,49 @@ mod tests {
             .unwrap()
     }
 
-    /// A database as an older hotpot left it: at the previous schema
-    /// version, holding these rows.
-    fn old_database(rows: &[(&str, Value)]) -> rusqlite::Connection {
+    /// Take a current database back to how an older hotpot left it, at
+    /// `version`: undo the later migrations which a second run would trip
+    /// over, and wind back `user_version`.
+    fn downgrade(conn: &rusqlite::Connection, version: usize) {
+        assert!(version < MIGRATIONS.len());
+        if version <= HASH_VERSION {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS activities_content_hash; \
+                 ALTER TABLE activities DROP COLUMN content_hash;",
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+    }
+
+    /// A database as an older hotpot left it: at schema `version`, holding
+    /// these rows.
+    fn database_at(version: usize, rows: &[(&str, Value)]) -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         apply_schema(&mut conn).unwrap();
         for (file, props) in rows {
             insert(&conn, file, props);
         }
-        conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
-            .unwrap();
+        downgrade(&conn, version);
         conn
     }
 
+    fn old_database(rows: &[(&str, Value)]) -> rusqlite::Connection {
+        database_at(PREVIOUS_VERSION, rows)
+    }
+
     #[test]
-    fn test_normalize_migration_is_last() {
-        assert_eq!(MIGRATIONS.len(), PREVIOUS_VERSION + 1);
+    fn test_migration_order() {
+        // Existing entries never move: `user_version` counts them.
         assert!(matches!(
-            MIGRATIONS.last(),
-            Some(Migration::Func("normalize_activity_types", _))
+            MIGRATIONS[PREVIOUS_VERSION],
+            Migration::Func("normalize_activity_types", _)
         ));
+        assert!(matches!(
+            MIGRATIONS[HASH_VERSION],
+            Migration::Sql(sql) if sql.contains("content_hash")
+        ));
+        assert_eq!(MIGRATIONS.len(), HASH_VERSION + 1);
     }
 
     #[test]
@@ -740,8 +773,7 @@ mod tests {
         assert_eq!(dump(&conn), migrated);
 
         // ...and nor does the migration itself, if it were to run again.
-        conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
-            .unwrap();
+        downgrade(&conn, PREVIOUS_VERSION);
         apply_schema(&mut conn).unwrap();
         assert_eq!(dump(&conn), migrated);
         assert_eq!(version(&conn), MIGRATIONS.len());
@@ -803,8 +835,7 @@ mod tests {
                 };
                 insert(&conn, &format!("file-{i}"), &props);
             }
-            conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
-                .unwrap();
+            downgrade(&conn, PREVIOUS_VERSION);
         }
 
         let count = |db: &Database, filter: &str| {
@@ -835,6 +866,133 @@ mod tests {
     #[test]
     fn test_new_database_is_fully_migrated() {
         let db = Database::memory().unwrap();
+        assert_eq!(version(&db.connection().unwrap()), MIGRATIONS.len());
+    }
+
+    fn columns(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('activities')")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn has_hash_index(conn: &rusqlite::Connection) -> bool {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_index_list('activities') \
+             WHERE name = 'activities_content_hash'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    }
+
+    fn hashes(conn: &rusqlite::Connection) -> Vec<(String, Option<String>)> {
+        let mut stmt = conn
+            .prepare("SELECT file, content_hash FROM activities ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_migration_adds_content_hash() {
+        let rows = [
+            ("/data/a.gpx", json!({"activity_type": "cycling"})),
+            ("upload:b.fit", json!({})),
+            ("strava:1", json!({"n": 1})),
+        ];
+        let mut conn = database_at(HASH_VERSION, &rows);
+        assert!(!columns(&conn).contains(&"content_hash".to_owned()));
+        assert!(!has_hash_index(&conn));
+        let before = dump(&conn);
+
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert_eq!(version(&conn), HASH_VERSION + 1);
+        assert!(columns(&conn).contains(&"content_hash".to_owned()));
+        assert!(has_hash_index(&conn));
+
+        // The rows are as they were, and have no hash: there's nothing
+        // left to work one out from.
+        assert_eq!(dump(&conn), before);
+        let expected: Vec<_> = rows.iter().map(|(f, _)| (f.to_string(), None)).collect();
+        assert_eq!(hashes(&conn), expected);
+
+        // The index covers the column a lookup by hash goes through.
+        let found: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM activities INDEXED BY activities_content_hash \
+                 WHERE content_hash = 'x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 0);
+
+        // Starting up again changes nothing, and doesn't fail on the
+        // column already being there.
+        conn.execute(
+            "UPDATE activities SET content_hash = 'v1:abc' WHERE file = 'strava:1'",
+            [],
+        )
+        .unwrap();
+        let migrated = hashes(&conn);
+        apply_schema(&mut conn).unwrap();
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(hashes(&conn), migrated);
+        assert_eq!(dump(&conn), before);
+        assert_eq!(version(&conn), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn test_content_hash_migration_from_oldest_version() {
+        // Every migration in turn, from a database which has had none.
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO activities (file, properties) VALUES ('a', '{\"sport\": \"hiking\"}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(version(&conn), 0);
+
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(has_hash_index(&conn));
+        assert_eq!(hashes(&conn), [("a".to_owned(), None)]);
+        assert_eq!(properties(&conn, "a")["activity_type"], "hiking");
+    }
+
+    #[test]
+    fn test_content_hash_migration_on_file_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+
+        {
+            let db = Database::new(&path).unwrap();
+            let conn = db.connection().unwrap();
+            for i in 0..100 {
+                insert(&conn, &format!("file-{i}"), &json!({"n": i}));
+            }
+            downgrade(&conn, HASH_VERSION);
+        }
+
+        let db = Database::open(&path).unwrap();
+        let conn = db.connection().unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(has_hash_index(&conn));
+        assert_eq!(hashes(&conn).len(), 100);
+        assert!(hashes(&conn).iter().all(|(_, hash)| hash.is_none()));
+        drop(conn);
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
         assert_eq!(version(&db.connection().unwrap()), MIGRATIONS.len());
     }
 }
