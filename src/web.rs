@@ -583,7 +583,16 @@ async fn upload_activity(
         return (StatusCode::UNAUTHORIZED, "bad token");
     }
 
-    while let Some(field) = multipart.next_field().await.expect("to get form field") {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!("invalid multipart upload: {}", err);
+                return (err.status(), "invalid multipart body");
+            }
+        };
+
         if field.name() != Some("file") {
             continue;
         }
@@ -604,7 +613,13 @@ async fn upload_activity(
             comp
         );
 
-        let bytes = field.bytes().await.unwrap();
+        let bytes = match field.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!("failed to read uploaded file: {}", err);
+                return (err.status(), "invalid multipart body");
+            }
+        };
         let reader = Cursor::new(bytes);
         let Ok(Some(activity)) = activity::read(reader, media_type, comp) else {
             return (StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file");
@@ -714,6 +729,59 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_malformed_upload_is_rejected() {
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: false,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: true,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(Database::memory().expect("db create"))
+        .unwrap();
+
+        let file_field = "--X\r\nContent-Disposition: form-data; name=\"file\"; \
+                          filename=\"a.fit\"\r\n\r\n";
+
+        let mut too_large = file_field.as_bytes().to_vec();
+        too_large.resize(16 * 1024 * 1024, 0);
+        too_large.extend_from_slice(b"\r\n--X--\r\n");
+
+        let cases: [(&str, Vec<u8>, StatusCode); 4] = [
+            ("no parts", b"garbage".to_vec(), StatusCode::BAD_REQUEST),
+            (
+                "truncated in a field",
+                format!("{file_field}truncated").into_bytes(),
+                StatusCode::BAD_REQUEST,
+            ),
+            ("over body limit", too_large, StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                "not an activity",
+                format!("{file_field}junk\r\n--X--\r\n").into_bytes(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ];
+
+        for (name, body, expected) in cases {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/upload")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=X")
+                .body(Body::from(body))
+                .unwrap();
+
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{name}");
+        }
+    }
 
     #[tokio::test]
     async fn test_tile_caching() {
