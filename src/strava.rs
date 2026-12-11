@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 
 use crate::activity;
 use crate::activity::RawActivity;
-use crate::db::Database;
+use crate::db::{self, Database};
 use crate::external::unwrap_response;
 use crate::track_stats::METERS_PER_SEC_TO_KMH;
 use crate::web::AppState;
@@ -452,7 +452,32 @@ async fn receive_webhook(
         }
     };
 
-    let polyline = polyline::decode_polyline(&activity.map.polyline, 5).expect("valid polyline");
+    let activity_id = activity.id;
+    match store_activity(&db, &db_config, activity) {
+        Ok(true) => {
+            tracing::info!("Imported Strava activity {} via webhook", activity_id);
+            (StatusCode::OK, "added!")
+        }
+        Ok(false) => {
+            tracing::info!("Skipping virtual Strava activity {}", activity_id);
+            (StatusCode::NO_CONTENT, "skipped")
+        }
+        Err(e) => {
+            tracing::error!("error writing activity: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "error writing activity")
+        }
+    }
+}
+
+/// Write an activity fetched from the API to the database. Returns `false` if
+/// it was skipped for being a virtual activity.
+fn store_activity(
+    db: &Database,
+    db_config: &db::Config,
+    activity: SummaryActivity,
+) -> Result<bool> {
+    let polyline = polyline::decode_polyline(&activity.map.polyline, 5)
+        .map_err(|e| anyhow!("invalid polyline: {e}"))?;
     let properties = activity.properties();
 
     // Filter out virtual activities. In my own data I see both "Virtual Ride"
@@ -462,12 +487,12 @@ async fn receive_webhook(
         .and_then(|t| t.as_str())
         .is_some_and(|ty| ty.starts_with("Virtual"))
     {
-        tracing::info!("Skipping virtual Strava activity {}", activity.id);
-        return (StatusCode::NO_CONTENT, "skipped");
+        return Ok(false);
     }
 
-    if let Err(e) = activity::upsert(
-        &mut db.connection().unwrap(),
+    let mut conn = db.connection()?;
+    activity::upsert(
+        &mut conn,
         &format!("strava:{}", activity.id),
         RawActivity {
             title: Some(activity.name),
@@ -475,13 +500,64 @@ async fn receive_webhook(
             tracks: MultiLineString::from(polyline),
             properties,
         },
-        &db_config,
-    ) {
-        tracing::error!("error writing activity: {}", e);
-        return (StatusCode::INTERNAL_SERVER_ERROR, "error writing activity");
+        db_config,
+    )?;
+
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary_activity(kind: &str, polyline: &str) -> SummaryActivity {
+        serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "Morning Ride",
+            "map": { "polyline": polyline },
+            "start_date": "2024-01-02T03:04:05Z",
+            "type": kind,
+            "distance": 1000.0,
+            "average_speed": 5.0,
+            "max_speed": 10.0,
+        }))
+        .unwrap()
     }
 
-    tracing::info!("Imported Strava activity {} via webhook", activity.id);
+    fn count_activities(db: &Database) -> i64 {
+        db.connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM activities", [], |r| r.get(0))
+            .unwrap()
+    }
 
-    (StatusCode::OK, "added!")
+    #[test]
+    fn test_store_activity() {
+        let db = Database::memory().unwrap();
+        let config = db.load_config().unwrap();
+
+        let valid = "_p~iF~ps|U_ulLnnqC_mqNvxq`@";
+        assert!(store_activity(&db, &config, summary_activity("Ride", valid)).unwrap());
+        assert_eq!(count_activities(&db), 1);
+
+        let skipped = store_activity(&db, &config, summary_activity("VirtualRide", valid));
+        assert!(!skipped.unwrap());
+    }
+
+    #[test]
+    fn test_invalid_polyline_is_an_error() {
+        let db = Database::memory().unwrap();
+        let config = db.load_config().unwrap();
+
+        // A byte outside the encoding's alphabet, a truncated coordinate pair,
+        // and a latitude past 90 degrees.
+        for polyline in ["_p~iF ~ps|U", "_p~iF", "~~~~~~~~~~~~"] {
+            let activity = summary_activity("Ride", polyline);
+            assert!(
+                store_activity(&db, &config, activity).is_err(),
+                "{polyline:?}"
+            );
+        }
+        assert_eq!(count_activities(&db), 0);
+    }
 }
