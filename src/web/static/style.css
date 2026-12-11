@@ -1,4 +1,6 @@
 :root {
+    color-scheme: light;
+
     --panel-bg: #fafafc;
     --input-bg: #fff;
     --border: #d4d4d8;
@@ -8,6 +10,11 @@
     --accent-tint: color-mix(in srgb, var(--accent) 15%, transparent);
     --row-hover: color-mix(in srgb, var(--panel-bg), var(--border) 35%);
     --error: #c0392b;
+    --error-text: color-mix(in srgb, var(--error), black 20%);
+    --panel-ring: rgb(0 0 0 / 0.06);
+    --control-bg: #fff;
+    --control-ring: rgb(0 0 0 / 0.1);
+    --control-icon: #333;
     --font-ui: system-ui, sans-serif;
     --font-mono: ui-monospace, monospace;
 
@@ -23,6 +30,23 @@
 
     /* Height of mobile browser chrome overlapping the full-bleed map */
     --toolbar-inset: 0px;
+}
+
+:root[data-theme="dark"] {
+    color-scheme: dark;
+
+    --panel-bg: #1c1c1f;
+    --input-bg: #27272a;
+    --border: #3f3f46;
+    --text-primary: #f4f4f5;
+    --text-muted: #b4b4bd;
+    --accent: #d4d4d8;
+    --error: #ef6b5b;
+    --error-text: color-mix(in srgb, var(--error), white 30%);
+    --panel-ring: rgb(255 255 255 / 0.1);
+    --control-bg: var(--panel-bg);
+    --control-ring: rgb(255 255 255 / 0.15);
+    --control-icon: #e4e4e7;
 }
 
 @supports (height: 100dvh) {
@@ -60,8 +84,34 @@ body {
     bottom: var(--toolbar-inset);
 }
 
-.maplibregl-ctrl-group button {
-    color: #333;
+.maplibregl-ctrl-group {
+    background: var(--control-bg);
+
+    &:not(:empty) {
+        box-shadow: 0 0 0 2px var(--control-ring);
+    }
+
+    button {
+        color: var(--control-icon);
+
+        + button {
+            border-top-color: var(--border);
+        }
+    }
+}
+
+.maplibregl-ctrl-attrib.maplibregl-compact {
+    background-color: var(--control-bg);
+    color: var(--text-muted);
+
+    a {
+        color: inherit;
+    }
+}
+
+/* MapLibre's own icons are dark SVG background images */
+:root[data-theme="dark"] :is(.maplibregl-ctrl-icon, .maplibregl-ctrl-attrib-button) {
+    filter: invert(1);
 }
 
 /* Settings panel */
@@ -81,7 +131,7 @@ body {
     background-color: var(--panel-bg);
     border-radius: var(--radius);
     box-shadow:
-        0 0 0 1px rgb(0 0 0 / 0.06),
+        0 0 0 1px var(--panel-ring),
         0 1px 3px rgb(0 0 0 / 0.08),
         0 6px 20px rgb(0 0 0 / 0.12);
     font-size: var(--text-sm);
@@ -222,7 +272,7 @@ body {
         border: 1px solid color-mix(in srgb, var(--error) 50%, transparent);
         border-radius: var(--radius);
         background-color: color-mix(in srgb, var(--error) 15%, transparent);
-        color: color-mix(in srgb, var(--error), black 20%);
+        color: var(--error-text);
         margin-top: 0.5rem;
 
         &:empty {
@@ -970,6 +1020,22 @@ body {
         border-radius: var(--radius);
         padding: 0.25rem 0;
         width: 14rem;
+    }
+
+    &[class*="anchor-top"] .maplibregl-popup-tip {
+        border-bottom-color: var(--input-bg);
+    }
+
+    &[class*="anchor-bottom"] .maplibregl-popup-tip {
+        border-top-color: var(--input-bg);
+    }
+
+    &.maplibregl-popup-anchor-left .maplibregl-popup-tip {
+        border-right-color: var(--input-bg);
+    }
+
+    &.maplibregl-popup-anchor-right .maplibregl-popup-tip {
+        border-left-color: var(--input-bg);
     }
 
     .__list {
