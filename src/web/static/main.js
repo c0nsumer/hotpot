@@ -1697,6 +1697,14 @@ class FilterReader {
   }
 }
 
+// The server refuses a filter with more terms than this. A condition is one
+// term, except `!(has? key)` which is two.
+const MAX_FILTER_TERMS = 32;
+
+function filterTerms(rows) {
+  return rows.reduce((terms, row) => terms + (row.op === "!has" ? 2 : 1), 0);
+}
+
 // `{ join, rows }` for a filter expression, or null if the builder can't
 // show it. A row is `{ key, op, value, kind }`. `value` is the text the
 // builder shows: the plain value, or for `in` the list between the brackets
@@ -1715,6 +1723,8 @@ function parseFilterRows(text) {
       }
       rows.push(reader.condition());
     }
+
+    if (filterTerms(rows) > MAX_FILTER_TERMS) return null;
 
     return { join: join ?? "&&", rows };
   } catch (_err) {
@@ -1986,6 +1996,8 @@ function createFilterModal(text, properties, onChange) {
           {
             class: "modal-link",
             click: () => {
+              // Leave room for the new row to become `!(has? key)`.
+              if (filterTerms(model.rows) + 2 > MAX_FILTER_TERMS) return;
               model.rows.push(emptyRow());
               render();
             },
