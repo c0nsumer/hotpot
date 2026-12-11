@@ -115,6 +115,17 @@
                                 <div id="tile-url" title="Click to copy">• • •</div>
                             </div>
                         </fieldset>
+
+                        <fieldset>
+                            <div class="form-row">
+                                <label for="theme-select">Theme</label>
+                                <select id="theme-select">
+                                    <option value="auto">Auto</option>
+                                    <option value="light">Light</option>
+                                    <option value="dark">Dark</option>
+                                </select>
+                            </div>
+                        </fieldset>
                     </form>
 
                     <div id="warnings-container"></div>
@@ -183,6 +194,7 @@
             presetSelect: document.getElementById("preset-select"),
             rasterUrl: document.getElementById("raster-url-input"),
             basemapSelect: document.getElementById("basemap-select"),
+            themeSelect: document.getElementById("theme-select"),
             properties: document.getElementById("property-modal-link"),
             help: document.getElementById("help-modal-link"),
             settingsToggle: document.getElementById("settings-toggle"),
@@ -360,6 +372,12 @@
             nodes.copyGradient.classList.add("--copied");
             setTimeout(() => nodes.copyGradient.classList.remove("--copied"), 1500);
         });
+
+        // Theme is a per-browser preference, so it's kept out of the URL hash
+        nodes.themeSelect.value = themePreference;
+        nodes.themeSelect.addEventListener("input", () =>
+            setThemePreference(nodes.themeSelect.value),
+        );
 
         // Wire up form to reactive data stuff
         document.querySelectorAll("#map-overlay [key]").forEach((el) => {

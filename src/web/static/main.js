@@ -15,6 +15,39 @@ const debounce = (fn, timeoutMs = 500) => {
   };
 };
 
+const darkModeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+// "light" or "dark" when picked in settings, "auto" follows the OS setting
+let themePreference = "auto";
+try {
+  const stored = window.localStorage.getItem("theme");
+  if (stored === "light" || stored === "dark") themePreference = stored;
+} catch (_err) {
+  // Storage is unavailable, so the choice only lasts for this page load
+}
+
+function setThemePreference(theme) {
+  themePreference = theme;
+  try {
+    if (theme === "auto") window.localStorage.removeItem("theme");
+    else window.localStorage.setItem("theme", theme);
+  } catch (_err) {}
+  applyTheme();
+}
+
+function currentTheme() {
+  if (themePreference !== "auto") return themePreference;
+  return darkModeQuery.matches ? "dark" : "light";
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = currentTheme();
+}
+
+// This script loads from <head>, so the theme is set before first paint
+applyTheme();
+darkModeQuery.addEventListener("change", () => applyTheme());
+
 const livewire = (props) => {
   const live = Object.entries(props).filter(([k, _fn]) => k.startsWith("$"));
   const state = { ...props };
@@ -712,10 +745,10 @@ class UploadButton {
     });
     btn.innerHTML = `
         <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <path d="M62.75 18H49.5H31C26.5817 18 23 21.5817 23 26V74C23 78.4183 26.5817 82 31 82H68C72.4183 82 76 78.4183 76 74V50C76 50 76 50 76 50C76 50 76 40.2484 76 34" stroke="black" stroke-width="8"/>
-            <path d="M62.5 18L76 34" stroke="black" stroke-width="8" stroke-linecap="round"/>
-            <path d="M62 18V27.5V28C62 31.3137 64.6863 34 68 34V34H72.0625H76" stroke="black" stroke-width="8" stroke-linecap="round"/>
-            <path d="M48 62C48 63.1046 48.8954 64 50 64C51.1046 64 52 63.1046 52 62H48ZM51.4142 36.5858C50.6332 35.8047 49.3668 35.8047 48.5858 36.5858L35.8579 49.3137C35.0768 50.0948 35.0768 51.3611 35.8579 52.1421C36.6389 52.9232 37.9052 52.9232 38.6863 52.1421L50 40.8284L61.3137 52.1421C62.0948 52.9232 63.3611 52.9232 64.1421 52.1421C64.9232 51.3611 64.9232 50.0948 64.1421 49.3137L51.4142 36.5858ZM52 62L52 38H48L48 62H52Z" fill="black"/>
+            <path d="M62.75 18H49.5H31C26.5817 18 23 21.5817 23 26V74C23 78.4183 26.5817 82 31 82H68C72.4183 82 76 78.4183 76 74V50C76 50 76 50 76 50C76 50 76 40.2484 76 34" stroke="currentColor" stroke-width="8"/>
+            <path d="M62.5 18L76 34" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>
+            <path d="M62 18V27.5V28C62 31.3137 64.6863 34 68 34V34H72.0625H76" stroke="currentColor" stroke-width="8" stroke-linecap="round"/>
+            <path d="M48 62C48 63.1046 48.8954 64 50 64C51.1046 64 52 63.1046 52 62H48ZM51.4142 36.5858C50.6332 35.8047 49.3668 35.8047 48.5858 36.5858L35.8579 49.3137C35.0768 50.0948 35.0768 51.3611 35.8579 52.1421C36.6389 52.9232 37.9052 52.9232 38.6863 52.1421L50 40.8284L61.3137 52.1421C62.0948 52.9232 63.3611 52.9232 64.1421 52.1421C64.9232 51.3611 64.9232 50.0948 64.1421 49.3137L51.4142 36.5858ZM52 62L52 38H48L48 62H52Z" fill="currentColor"/>
         </svg>
     `;
 
