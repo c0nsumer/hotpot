@@ -3,6 +3,7 @@ pub mod date;
 pub mod db;
 pub mod export;
 pub mod external;
+pub mod file;
 pub mod filter;
 pub mod inspect;
 pub mod raster;

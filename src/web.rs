@@ -605,18 +605,32 @@ async fn upload_activity(
 
         let bytes = field.bytes().await.unwrap();
         let reader = Cursor::new(bytes);
-        let Ok(Some(activity)) = activity::read(reader, media_type, comp) else {
+
+        // A GPX file can hold several tracks, each stored as its own activity.
+        let mut added = 0;
+        for (index, activity) in activity::read_all(reader, media_type, comp).enumerate() {
+            let activity = match activity {
+                Ok(Some(activity)) => activity,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::error!(track = index + 1, "failed to read activity: {:?}", err);
+                    continue;
+                }
+            };
+
+            let activity_id = activity::track_key(&format!("upload:{}", file_name), index);
+
+            if let Err(err) = db.connection().and_then(|mut conn| {
+                activity::upsert(&mut conn, &activity_id, activity, &db_config)
+            }) {
+                tracing::error!("failed to insert activity: {:?}", err);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
+            }
+            added += 1;
+        }
+
+        if added == 0 {
             return (StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file");
-        };
-
-        let activity_id = format!("upload:{}", file_name);
-
-        if let Err(err) = db
-            .connection()
-            .and_then(|mut conn| activity::upsert(&mut conn, &activity_id, activity, &db_config))
-        {
-            tracing::error!("failed to insert activity: {:?}", err);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
         }
     }
 

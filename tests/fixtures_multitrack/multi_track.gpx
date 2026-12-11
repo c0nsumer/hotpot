@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Synthetic test data, the coordinates are made up. Five tracks:
+    1. a normal track
+    2. unescaped "&" and "<" in <name> and <desc> (not well-formed XML)
+    3. a bad coordinate, so the track can't be read
+    4. a virtual activity, which is skipped
+    5. a track with no name
+-->
+<gpx creator="hotpot tests" version="1.1" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Morning Loop</name>
+    <type>hiking</type>
+    <trkseg>
+      <trkpt lat="10.000000" lon="20.000000">
+        <ele>100.0</ele>
+        <time>2021-03-01T10:00:00Z</time>
+      </trkpt>
+      <trkpt lat="10.002000" lon="20.003000">
+        <ele>102.0</ele>
+        <time>2021-03-01T10:01:00Z</time>
+      </trkpt>
+      <trkpt lat="10.004000" lon="20.006000">
+        <ele>104.0</ele>
+        <time>2021-03-01T10:02:00Z</time>
+      </trkpt>
+      <trkpt lat="10.006000" lon="20.009000">
+        <ele>106.0</ele>
+        <time>2021-03-01T10:03:00Z</time>
+      </trkpt>
+      <trkpt lat="10.008000" lon="20.012000">
+        <ele>108.0</ele>
+        <time>2021-03-01T10:04:00Z</time>
+      </trkpt>
+      <trkpt lat="10.010000" lon="20.015000">
+        <ele>110.0</ele>
+        <time>2021-03-01T10:05:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+  <trk>
+    <name>Spring R&R <fast> ---- Racing</name>
+    <desc>5 < 6 & that's fine</desc>
+    <trkseg>
+      <trkpt lat="10.100000" lon="20.100000">
+        <ele>100.0</ele>
+        <time>2021-04-02T10:00:00Z</time>
+      </trkpt>
+      <trkpt lat="10.102000" lon="20.103000">
+        <ele>102.0</ele>
+        <time>2021-04-02T10:01:00Z</time>
+      </trkpt>
+      <trkpt lat="10.104000" lon="20.106000">
+        <ele>104.0</ele>
+        <time>2021-04-02T10:02:00Z</time>
+      </trkpt>
+      <trkpt lat="10.106000" lon="20.109000">
+        <ele>106.0</ele>
+        <time>2021-04-02T10:03:00Z</time>
+      </trkpt>
+      <trkpt lat="10.108000" lon="20.112000">
+        <ele>108.0</ele>
+        <time>2021-04-02T10:04:00Z</time>
+      </trkpt>
+      <trkpt lat="10.110000" lon="20.115000">
+        <ele>110.0</ele>
+        <time>2021-04-02T10:05:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+  <trk>
+    <name>Broken</name>
+    <trkseg>
+      <trkpt lat="10.200000" lon="20.200000">
+        <ele>100.0</ele>
+        <time>2021-05-03T10:00:00Z</time>
+      </trkpt>
+      <trkpt lat="10.202000" lon="20.203000">
+        <ele>102.0</ele>
+        <time>2021-05-03T10:01:00Z</time>
+      </trkpt>
+      <trkpt lat="10.204000" lon="20.206000">
+        <ele>104.0</ele>
+        <time>2021-05-03T10:02:00Z</time>
+      </trkpt>
+      <trkpt lat="not-a-number" lon="20.209000">
+        <ele>106.0</ele>
+        <time>2021-05-03T10:03:00Z</time>
+      </trkpt>
+      <trkpt lat="10.208000" lon="20.212000">
+        <ele>108.0</ele>
+        <time>2021-05-03T10:04:00Z</time>
+      </trkpt>
+      <trkpt lat="10.210000" lon="20.215000">
+        <ele>110.0</ele>
+        <time>2021-05-03T10:05:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+  <trk>
+    <name>Trainer</name>
+    <type>VirtualRide</type>
+    <trkseg>
+      <trkpt lat="10.300000" lon="20.300000">
+        <ele>100.0</ele>
+        <time>2021-06-04T10:00:00Z</time>
+      </trkpt>
+      <trkpt lat="10.302000" lon="20.303000">
+        <ele>102.0</ele>
+        <time>2021-06-04T10:01:00Z</time>
+      </trkpt>
+      <trkpt lat="10.304000" lon="20.306000">
+        <ele>104.0</ele>
+        <time>2021-06-04T10:02:00Z</time>
+      </trkpt>
+      <trkpt lat="10.306000" lon="20.309000">
+        <ele>106.0</ele>
+        <time>2021-06-04T10:03:00Z</time>
+      </trkpt>
+      <trkpt lat="10.308000" lon="20.312000">
+        <ele>108.0</ele>
+        <time>2021-06-04T10:04:00Z</time>
+      </trkpt>
+      <trkpt lat="10.310000" lon="20.315000">
+        <ele>110.0</ele>
+        <time>2021-06-04T10:05:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+  <trk>
+    
+    <trkseg>
+      <trkpt lat="10.400000" lon="20.400000">
+        <ele>100.0</ele>
+        <time>2021-07-05T10:00:00Z</time>
+      </trkpt>
+      <trkpt lat="10.402000" lon="20.403000">
+        <ele>102.0</ele>
+        <time>2021-07-05T10:01:00Z</time>
+      </trkpt>
+      <trkpt lat="10.404000" lon="20.406000">
+        <ele>104.0</ele>
+        <time>2021-07-05T10:02:00Z</time>
+      </trkpt>
+      <trkpt lat="10.406000" lon="20.409000">
+        <ele>106.0</ele>
+        <time>2021-07-05T10:03:00Z</time>
+      </trkpt>
+      <trkpt lat="10.408000" lon="20.412000">
+        <ele>108.0</ele>
+        <time>2021-07-05T10:04:00Z</time>
+      </trkpt>
+      <trkpt lat="10.410000" lon="20.415000">
+        <ele>110.0</ele>
+        <time>2021-07-05T10:05:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+</gpx>

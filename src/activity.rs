@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 
 use crate::db;
 use crate::db::{Config, Database, encode_line};
+use crate::file::gpx::GpxTracks;
 use crate::tile::{BBox, LngLat, Tile, WebMercator};
 use crate::track_stats::{TrackPoint, TrackStats};
 
@@ -209,34 +210,71 @@ pub enum Compression {
     Gzip,
 }
 
-pub fn read<R>(rdr: R, kind: MediaType, comp: Compression) -> Result<Option<RawActivity>>
+/// The activities in one file, in file order. Each item is one activity:
+/// `Ok(None)` is an activity to skip (no track data, virtual), and `Err` is
+/// one which couldn't be read.
+///
+/// FIT and TCX files yield exactly one item. A GPX file yields one item per
+/// `<trk>`, read lazily so that a huge multi-track file is never held in
+/// memory at once.
+pub type Activities = Box<dyn Iterator<Item = Result<Option<RawActivity>>> + Send>;
+
+/// The `activities.file` key for the activity at `index` (zero-based) within
+/// the file identified by `file_key`.
+///
+/// The first activity uses the file's key as-is, so files with a single
+/// activity (nearly all of them) are keyed exactly as they were before
+/// multi-track GPX files were supported. Each later activity appends `#` and
+/// its one-based position in the file: the second `<trk>` of
+/// `/data/all.gpx` is `/data/all.gpx#2`, the third `/data/all.gpx#3`, etc.
+/// Positions count every `<trk>`, including skipped and unreadable ones, so a
+/// key doesn't shift when an earlier track is fixed.
+pub fn track_key(file_key: &str, index: usize) -> String {
+    match index {
+        0 => file_key.to_owned(),
+        n => format!("{file_key}#{}", n + 1),
+    }
+}
+
+/// Read every activity in a file. See [`Activities`].
+pub fn read_all<R>(rdr: R, kind: MediaType, comp: Compression) -> Activities
 where
-    R: Read + 'static,
+    R: Read + Send + 'static,
 {
-    let mut reader: BufReader<Box<dyn Read>> = BufReader::new(match comp {
+    let mut reader: BufReader<Box<dyn Read + Send>> = BufReader::new(match comp {
         Compression::None => Box::new(rdr),
         Compression::Gzip => Box::new(GzDecoder::new(rdr)),
     });
 
     match kind {
-        MediaType::Gpx => parse_gpx(&mut reader),
-        MediaType::Fit => parse_fit(&mut reader),
-        MediaType::Tcx => parse_tcx(&mut reader),
+        MediaType::Gpx => Box::new(GpxTracks::new(reader)),
+        MediaType::Fit => Box::new(std::iter::once_with(move || parse_fit(&mut reader))),
+        MediaType::Tcx => Box::new(std::iter::once_with(move || parse_tcx(&mut reader))),
     }
 }
 
-pub fn read_file(p: &Path) -> Result<Option<RawActivity>> {
+/// Read the first activity in a file, for sources where a file is known to be
+/// a single activity.
+pub fn read<R>(rdr: R, kind: MediaType, comp: Compression) -> Result<Option<RawActivity>>
+where
+    R: Read + Send + 'static,
+{
+    read_all(rdr, kind, comp).next().unwrap_or(Ok(None))
+}
+
+/// Read every activity in the file at `p`. Unsupported file types have none.
+pub fn read_file(p: &Path) -> Result<Activities> {
     let Some(file_name) = p.file_name().and_then(|f| f.to_str()) else {
         return Err(anyhow!("no file name"));
     };
 
     let Some((media_type, comp)) = get_file_type(file_name) else {
         // Just skip over unsupported file types.
-        return Ok(None);
+        return Ok(Box::new(std::iter::empty()));
     };
 
     let file = File::open(p)?;
-    read(file, media_type, comp)
+    Ok(read_all(file, media_type, comp))
 }
 
 // Not an exhaustive list, but the most obvious of the FIT "sub_sports" which it
@@ -366,68 +404,6 @@ fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
         title: None,
         start_time: start_time.map(|ts| OffsetDateTime::from_unix_timestamp(ts).unwrap()),
         tracks: MultiLineString::from(line),
-    }))
-}
-
-fn parse_gpx<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
-    let gpx = gpx::read(reader)?;
-
-    // Just take the first track (generally the only one).
-    let Some(track) = gpx.tracks.first() else {
-        return Ok(None);
-    };
-
-    let mut properties = HashMap::new();
-
-    if let Some(ref ty) = track.type_ {
-        // Skip virtual activities. <type> is free form, so this won't be exhaustive.
-        if ty.starts_with("Virtual") {
-            return Ok(None);
-        }
-
-        properties.insert(
-            "activity_type".to_owned(),
-            serde_json::Value::String(ty.to_owned()),
-        );
-    }
-
-    let start_time = gpx.metadata.and_then(|m| m.time).map(OffsetDateTime::from);
-
-    let mut track_points = vec![];
-    let mut lines = vec![];
-
-    for segment in &track.segments {
-        let mut line = vec![];
-        for pt in &segment.points {
-            let point = pt.point();
-            line.push(point);
-            track_points.push(TrackPoint {
-                point,
-                elevation: pt.elevation,
-                timestamp: pt
-                    .time
-                    .map(OffsetDateTime::from)
-                    .map(OffsetDateTime::unix_timestamp),
-            });
-        }
-
-        if !line.is_empty() {
-            lines.push(LineString::from(line));
-        }
-    }
-
-    if track_points.is_empty() {
-        return Ok(None);
-    }
-
-    let stats = TrackStats::from_points(&track_points);
-    stats.merge_into(&mut properties);
-
-    Ok(Some(RawActivity {
-        start_time,
-        properties,
-        title: track.name.clone(),
-        tracks: MultiLineString::new(lines),
     }))
 }
 
@@ -771,30 +747,78 @@ pub fn import_path(
                     None
                 }
             })
-            .filter_map(|(path, file_key)| {
-                let activity = read_file(&path)
-                    .inspect_err(|err| {
+            .try_for_each_with(tx, |tx, (path, file_key)| {
+                let activities = match read_file(&path) {
+                    Ok(activities) => activities,
+                    Err(err) => {
                         tracing::error!(?path, ?err, "failed to read activity");
                         failed.fetch_add(1, Ordering::Relaxed);
-                    })
-                    .inspect(|activity| {
-                        if activity.is_none() {
-                            tracing::debug!(?path, "skipping, no track data");
+                        return Ok(());
+                    }
+                };
+
+                let send = |tx: &mpsc::SyncSender<_>, key: String, activity: RawActivity| {
+                    tx.send((key, activity))
+                        .map_err(|_| anyhow!("DB writer finished before activity reader"))
+                };
+
+                // The first activity is stored under the plain file key, which
+                // is what marks this file as already imported next time. Hold
+                // it back until the rest of the file is in, so an interrupted
+                // import of a big multi-track file is picked up again.
+                let mut first = None;
+                let mut count = 0;
+
+                for (index, activity) in activities.enumerate() {
+                    count += 1;
+                    let key = track_key(&file_key, index);
+
+                    let mut activity = match activity {
+                        Ok(Some(activity)) => activity,
+                        Ok(None) => {
+                            tracing::debug!(?path, track = index + 1, "skipping, no track data");
                             skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
                         }
-                    })
-                    .ok()??;
+                        Err(err) => {
+                            tracing::error!(
+                                ?path,
+                                track = index + 1,
+                                ?err,
+                                "failed to read activity"
+                            );
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
 
-                Some((path, file_key, activity))
-            })
-            .try_for_each_with(tx, |tx, (path, file_key, mut activity)| {
-                tracing::debug!(?path, "importing activity");
+                    if index > 0 && known_files.contains(&key) {
+                        tracing::debug!(?path, track = index + 1, "skipping, already imported");
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
 
-                // Merge with activity properties
-                prop_source.enrich(&path, &mut activity);
+                    tracing::debug!(?path, track = index + 1, "importing activity");
 
-                tx.send((file_key, activity))
-                    .map_err(|_| anyhow!("DB writer finished before activity reader"))
+                    // Merge with activity properties
+                    prop_source.enrich(&path, &mut activity);
+
+                    if index == 0 {
+                        first = Some(activity);
+                    } else {
+                        send(tx, key, activity)?;
+                    }
+                }
+
+                if count == 0 {
+                    tracing::debug!(?path, "skipping, no track data");
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                }
+
+                match first {
+                    Some(activity) => send(tx, file_key, activity),
+                    None => Ok(()),
+                }
             });
 
         let write_result = write_thread.join().expect("db writer thread panicked");
@@ -852,6 +876,149 @@ mod tests {
                 .collect();
             assert_eq!(lines, [2, 2], "z{z}");
         }
+    }
+
+    #[test]
+    fn test_track_key_format() {
+        // The first (usually only) activity in a file keeps the file's key.
+        assert_eq!(track_key("/data/ride.gpx", 0), "/data/ride.gpx");
+        assert_eq!(track_key("upload:ride.gpx", 0), "upload:ride.gpx");
+        assert_eq!(track_key("strava:123", 0), "strava:123");
+
+        // Later ones append their one-based position in the file.
+        assert_eq!(track_key("/data/all.gpx", 1), "/data/all.gpx#2");
+        assert_eq!(track_key("upload:all.gpx.gz", 9), "upload:all.gpx.gz#10");
+    }
+
+    const MULTI_TRACK: &str = "tests/fixtures_multitrack/multi_track.gpx";
+
+    #[test]
+    fn test_read_all_gzipped_gpx() {
+        use std::io::Write;
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&std::fs::read(MULTI_TRACK).unwrap()).unwrap();
+        let bytes = std::io::Cursor::new(gz.finish().unwrap());
+
+        let activities: Vec<_> = read_all(bytes, MediaType::Gpx, Compression::Gzip).collect();
+        assert_eq!(activities.len(), 5, "one item per <trk>");
+
+        let readable = activities.iter().filter(|a| matches!(a, Ok(Some(_))));
+        assert_eq!(readable.count(), 3);
+    }
+
+    #[test]
+    fn test_read_returns_first_activity() {
+        let file = File::open(MULTI_TRACK).unwrap();
+        let activity = read(file, MediaType::Gpx, Compression::None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(activity.title.as_deref(), Some("Morning Loop"));
+    }
+
+    /// `(file, created_at)` for every stored activity, ordered by key.
+    fn stored_activities(db: &Database) -> Vec<(String, String)> {
+        let conn = db.connection().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT file, created_at FROM activities ORDER BY file")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn import(db: &Database, path: &Path) {
+        let config = db.load_config().unwrap();
+        import_path(path, db, &config, &PropertySource::default()).unwrap();
+    }
+
+    #[test]
+    fn test_import_multi_track_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(&dir.path().join("test.sqlite3")).unwrap();
+        let path = Path::new(MULTI_TRACK).canonicalize().unwrap();
+        let file_key = path.to_str().unwrap();
+
+        import(&db, &path);
+
+        // Track 3 is unreadable and track 4 is virtual. The rest keep the
+        // position they have in the file.
+        let files: Vec<_> = stored_activities(&db).into_iter().map(|a| a.0).collect();
+        assert_eq!(
+            files,
+            [
+                file_key.to_owned(),
+                format!("{file_key}#2"),
+                format!("{file_key}#5")
+            ]
+        );
+
+        let conn = db.connection().unwrap();
+        let (title, activity_type, start_time): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT title, properties ->> 'activity_type', start_time \
+                 FROM activities WHERE file = ?",
+                params![format!("{file_key}#2")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Spring R&R <fast> ---- Racing");
+        assert_eq!(activity_type, None);
+        assert!(start_time.starts_with("2021-04-02"), "{start_time}");
+
+        let tiles: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT activity_id) FROM activity_tiles",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tiles, 3, "each activity has its own tiles");
+    }
+
+    #[test]
+    fn test_reimport_multi_track_file_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(&dir.path().join("test.sqlite3")).unwrap();
+        let path = Path::new(MULTI_TRACK).canonicalize().unwrap();
+
+        import(&db, &path);
+        let first = stored_activities(&db);
+        assert_eq!(first.len(), 3);
+
+        // Importing the file again, alone or via its directory, changes nothing.
+        import(&db, &path);
+        import(&db, path.parent().unwrap());
+        assert_eq!(first, stored_activities(&db));
+    }
+
+    #[test]
+    fn test_interrupted_multi_track_import_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(&dir.path().join("test.sqlite3")).unwrap();
+        let path = Path::new(MULTI_TRACK).canonicalize().unwrap();
+        let file_key = path.to_str().unwrap();
+
+        import(&db, &path);
+        let first = stored_activities(&db);
+
+        // The plain file key is written last, so a file which was only partly
+        // imported looks like this: later tracks present, the first missing.
+        db.connection()
+            .unwrap()
+            .execute(
+                "DELETE FROM activities WHERE file IN (?, ?)",
+                params![file_key, format!("{file_key}#5")],
+            )
+            .unwrap();
+
+        import(&db, &path);
+        let second = stored_activities(&db);
+
+        let files = |a: &[(String, String)]| a.iter().map(|a| a.0.clone()).collect::<Vec<_>>();
+        assert_eq!(files(&first), files(&second), "missing tracks are back");
+        assert_eq!(first[1], second[1], "the track already stored is untouched");
     }
 
     #[test]

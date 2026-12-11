@@ -137,6 +137,33 @@ fn test_import_deduplication() {
 }
 
 #[test]
+fn test_import_multi_track_gpx() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    // Five tracks: three are importable, one is unreadable, and one is virtual.
+    let file = "tests/fixtures_multitrack/multi_track.gpx";
+    build_subcommand(&db_path, "import", &[file]).success();
+    assert_eq!(get_activity_count(&db_path), 3);
+
+    let assert = build_subcommand(&db_path, "activities", &[]);
+    let result = assert.success();
+    let output = String::from_utf8_lossy(&result.get_output().stdout);
+    let lines: Vec<_> = output.lines().collect();
+
+    // The first track is keyed by the file alone, later ones by position.
+    assert!(lines.iter().any(|l| l.contains("multi_track.gpx\"")));
+    assert!(lines.iter().any(|l| l.contains("multi_track.gpx#2\"")));
+    assert!(lines.iter().any(|l| l.contains("multi_track.gpx#5\"")));
+    assert!(output.contains("Spring R&R <fast> ---- Racing"), "{output}");
+
+    // Importing again doesn't duplicate anything.
+    build_subcommand(&db_path, "import", &[file]).success();
+    build_subcommand(&db_path, "import", &["tests/fixtures_multitrack/"]).success();
+    assert_eq!(get_activity_count(&db_path), 3);
+}
+
+#[test]
 fn test_tile_rendering_with_empty_db() {
     let temp_dir = tempdir().unwrap();
     let db_path = temp_dir.path().join("test.sqlite3");
