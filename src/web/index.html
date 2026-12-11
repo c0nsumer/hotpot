@@ -80,7 +80,7 @@
 
                             <div class="form-row">
                                 <label for="basemap">Base Map</label>
-                                <select key="basemap" name="basemap" id="basemap-select">
+                                <select name="basemap" id="basemap-select">
                                     <optgroup label="Dark" data-theme="dark">
                                         <option value="dark" selected>Dark</option>
                                         <option value="dark-matter-nolabels">Dark (no labels)</option>
@@ -99,8 +99,25 @@
 
                             <div class="form-row" id="raster-url-input" style="display: none">
                                 <label for="rasterUrl">Raster URL</label>
-                                <input key="rasterUrl" name="rasterUrl" x-debounce
+                                <input key="rasterUrl" name="rasterUrl" id="raster-url" x-debounce
                                     placeholder="https://tile.example.com/{z}/{x}/{y}.png" />
+                            </div>
+
+                            <div class="form-row" id="basemap-name-input" style="display: none">
+                                <label for="basemap-name">Name</label>
+                                <div class="basemap-save-row">
+                                    <input name="basemapName" id="basemap-name" maxlength="60"
+                                        placeholder="Name to save as" />
+                                    <button type="button" class="icon-button" id="save-basemap"
+                                        title="Save basemap" aria-label="Save basemap">
+                                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3 3 7-7" /></svg>
+                                    </button>
+                                    <button type="button" class="icon-button" id="delete-basemap"
+                                        title="Delete saved basemap" aria-label="Delete saved basemap">
+                                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.5 8.5h7l.5-8.5" /></svg>
+                                    </button>
+                                </div>
+                                <div class="basemap-status" id="basemap-status"></div>
                             </div>
 
                             <div class="form-row">
@@ -182,7 +199,13 @@
             copyGradient: document.getElementById("copy-gradient"),
             presetSelect: document.getElementById("preset-select"),
             rasterUrl: document.getElementById("raster-url-input"),
+            rasterUrlInput: document.getElementById("raster-url"),
             basemapSelect: document.getElementById("basemap-select"),
+            basemapNameRow: document.getElementById("basemap-name-input"),
+            basemapName: document.getElementById("basemap-name"),
+            basemapStatus: document.getElementById("basemap-status"),
+            saveBasemap: document.getElementById("save-basemap"),
+            deleteBasemap: document.getElementById("delete-basemap"),
             properties: document.getElementById("property-modal-link"),
             help: document.getElementById("help-modal-link"),
             settingsToggle: document.getElementById("settings-toggle"),
@@ -267,8 +290,9 @@
                 "/tile/{z}/{x}/{y}{ratio}?" + $queryString,
         })
             .watch(["basemap"], ({ basemap }) => {
-                nodes.rasterUrl.style.display =
-                    basemap === "raster" ? "grid" : "none";
+                const display = basemap === "raster" ? "grid" : "none";
+                nodes.rasterUrl.style.display = display;
+                nodes.basemapNameRow.style.display = display;
             })
             .watch(["$styleUrl", "$tileUrl", "size"], ({ $styleUrl }) => {
                 map.setStyle($styleUrl);
@@ -332,8 +356,107 @@
             setTimeout(() => (nodes.tileUrl.innerText = original), 1500);
         });
 
+        // Saved basemaps are only names for raster URLs. The URL hash still
+        // carries `basemap=raster` and the URL itself, so links keep working
+        // for people who don't have the basemap saved.
+        const SAVED_PREFIX = "saved:";
+        const savedBasemaps = new SavedBasemaps();
+        const savedGroup = createElement.optgroup({ label: "Saved" });
+        const rasterOption = nodes.basemapSelect.querySelector('option[value="raster"]');
+
+        // Name of the selected saved basemap, or null for an unsaved raster URL
+        let savedName =
+            options.basemap === "raster"
+                ? (savedBasemaps.findByUrl(options.rasterUrl)?.name ?? null)
+                : null;
+
+        function updateBasemapSelect() {
+            savedGroup.replaceChildren(
+                ...savedBasemaps.items.map(({ name }) =>
+                    createElement.option({ value: SAVED_PREFIX + name }, name),
+                ),
+            );
+            savedBasemaps.items.length > 0
+                ? rasterOption.before(savedGroup)
+                : savedGroup.remove();
+
+            if (options.basemap !== "raster") {
+                nodes.basemapSelect.value = options.basemap;
+            } else {
+                nodes.basemapSelect.value =
+                    savedName != null ? SAVED_PREFIX + savedName : "raster";
+            }
+        }
+
+        function updateBasemapStatus(error = null) {
+            const saved = savedBasemaps.get(savedName);
+            const name = nodes.basemapName.value.trim();
+            const url = nodes.rasterUrlInput.value.trim();
+            const changed = saved?.name !== name || saved?.url !== url;
+
+            nodes.saveBasemap.disabled = !changed;
+            nodes.deleteBasemap.style.display = saved ? "" : "none";
+            nodes.basemapStatus.classList.toggle("--error", error != null);
+            nodes.basemapStatus.textContent =
+                error ??
+                (saved && changed
+                    ? "Unsaved changes."
+                    : !saved && url
+                      ? "Not saved. Name it to keep it in this browser."
+                      : "");
+        }
+
+        function saveBasemap() {
+            const basemap = {
+                name: nodes.basemapName.value.trim(),
+                url: nodes.rasterUrlInput.value.trim(),
+            };
+            const error = savedBasemaps.validate(basemap, savedName);
+            if (error != null) return updateBasemapStatus(error);
+
+            savedBasemaps.save(basemap, savedName);
+            savedName = basemap.name;
+            nodes.basemapName.value = basemap.name;
+            nodes.rasterUrlInput.value = basemap.url;
+            options.rasterUrl = basemap.url;
+            updateBasemapSelect();
+            updateBasemapStatus();
+        }
+
         let basemapModified = false;
-        nodes.basemapSelect.addEventListener("input", () => (basemapModified = true));
+        nodes.basemapSelect.addEventListener("input", () => {
+            basemapModified = true;
+
+            const value = nodes.basemapSelect.value;
+            const saved = value.startsWith(SAVED_PREFIX)
+                ? savedBasemaps.get(value.slice(SAVED_PREFIX.length))
+                : null;
+
+            savedName = saved?.name ?? null;
+            nodes.basemapName.value = savedName ?? "";
+            if (saved) {
+                nodes.rasterUrlInput.value = saved.url;
+                options.rasterUrl = saved.url;
+            }
+            options.basemap = saved ? "raster" : value;
+            updateBasemapStatus();
+        });
+
+        nodes.rasterUrlInput.addEventListener("input", () => updateBasemapStatus());
+        nodes.basemapName.addEventListener("input", () => updateBasemapStatus());
+        nodes.basemapName.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Enter") return;
+            ev.preventDefault();
+            saveBasemap();
+        });
+        nodes.saveBasemap.addEventListener("click", () => saveBasemap());
+        nodes.deleteBasemap.addEventListener("click", () => {
+            // The name and URL stay in the form, so saving again undoes this.
+            savedBasemaps.remove(savedName);
+            savedName = null;
+            updateBasemapSelect();
+            updateBasemapStatus();
+        });
 
         nodes.presetSelect.addEventListener("change", () => {
             const option = nodes.presetSelect.selectedOptions[0];
@@ -372,6 +495,10 @@
             // Restore saved value into the form element
             if (options[key] != null) el.value = options[key];
         });
+
+        updateBasemapSelect();
+        nodes.basemapName.value = savedName ?? "";
+        updateBasemapStatus();
 
         function updateMapTileSource() {
             if (typeof map.getSource("hotpot") !== "undefined") {
