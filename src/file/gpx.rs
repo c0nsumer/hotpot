@@ -188,7 +188,6 @@ struct Track {
 
 struct GpxMachine {
     state: State,
-    creator: Option<String>,
     metadata_time: Option<OffsetDateTime>,
 
     track: Track,
@@ -218,11 +217,7 @@ impl GpxMachine {
                 self.state = State::Trk;
             }
 
-            State::Root => match tag {
-                b"gpx" => self.creator = attribute(attrs, b"creator"),
-                b"metadata" => self.state = State::Metadata,
-                _ => {}
-            },
+            State::Root if tag == b"metadata" => self.state = State::Metadata,
 
             State::Metadata if tag == b"time" => self.state = State::MetadataTime,
 
@@ -357,8 +352,8 @@ impl GpxMachine {
 
     fn build_activity(&self, track: Track) -> Result<Option<RawActivity>> {
         let Track {
-            name: mut title,
-            mut activity_type,
+            name: title,
+            activity_type,
             description,
             lines,
             points,
@@ -371,20 +366,6 @@ impl GpxMachine {
                 Some(title) => err.context(format!("in track {title:?}")),
                 None => err,
             });
-        }
-
-        // rubiTrack has no <type>. It appends the activity type to the name
-        // instead: "Some Trail ---- Mountain Biking".
-        let is_rubitrack = self
-            .creator
-            .as_deref()
-            .is_some_and(|c| c.starts_with("rubiTrack"));
-        if is_rubitrack
-            && activity_type.is_none()
-            && let Some((name, ty)) = title.as_deref().and_then(|t| t.rsplit_once(" ---- "))
-        {
-            activity_type = Some(ty.trim().to_owned());
-            title = Some(name.trim().to_owned());
         }
 
         let mut properties = HashMap::new();
@@ -423,13 +404,6 @@ impl GpxMachine {
             properties,
         }))
     }
-}
-
-fn attribute(attrs: Attributes, key: &[u8]) -> Option<String> {
-    attrs
-        .flatten()
-        .find(|attr| attr.key.as_ref() == key)
-        .map(|attr| String::from_utf8_lossy(&attr.value).into_owned())
 }
 
 fn parse_point(attrs: Attributes) -> Result<TrackPoint> {
@@ -502,7 +476,6 @@ impl<R: BufRead> GpxTracks<R> {
             text_buf: Vec::new(),
             machine: GpxMachine {
                 state: State::Root,
-                creator: None,
                 metadata_time: None,
                 track: Track::default(),
                 current_point: None,
@@ -976,30 +949,15 @@ mod tests {
     }
 
     #[test]
-    fn rubitrack_names_carry_the_activity_type() {
-        let rubitrack = |inner: &str| {
-            format!(
-                r#"<gpx creator="rubiTrack - https://www.rubitrack.com">{}</gpx>"#,
-                trk(inner)
-            )
-        };
+    fn names_are_not_parsed_for_an_activity_type() {
+        let rubitrack = format!(
+            r#"<gpx creator="rubiTrack - https://www.rubitrack.com">{}</gpx>"#,
+            trk("<name>Spring R&R ---- Racing</name><desc>9th (of 79)</desc>")
+        );
 
-        let activity = parse(&rubitrack(
-            "<name>Spring R&R ---- Racing</name><desc>9th (of 79)</desc>",
-        ))
-        .unwrap();
-        assert_eq!(activity.title.as_deref(), Some("Spring R&R"));
-        assert_eq!(string_prop(&activity, "activity_type"), Some("Racing"));
-        assert_eq!(string_prop(&activity, "description"), Some("9th (of 79)"));
-
-        // An explicit <type> wins, and the name is left alone.
-        let activity = parse(&rubitrack("<name>A ---- B</name><type>C</type>")).unwrap();
-        assert_eq!(activity.title.as_deref(), Some("A ---- B"));
-        assert_eq!(string_prop(&activity, "activity_type"), Some("C"));
-
-        // Other creators' names are left alone.
-        let activity = parse(&gpx(&[trk("<name>A ---- B</name>")])).unwrap();
-        assert_eq!(activity.title.as_deref(), Some("A ---- B"));
+        let activity = parse(&rubitrack).unwrap();
+        assert_eq!(activity.title.as_deref(), Some("Spring R&R ---- Racing"));
         assert!(!activity.properties.contains_key("activity_type"));
+        assert_eq!(string_prop(&activity, "description"), Some("9th (of 79)"));
     }
 }
