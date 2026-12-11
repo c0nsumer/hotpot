@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -23,6 +23,7 @@ use crate::activity_type;
 use crate::db;
 use crate::db::{Config, Database, encode_line};
 use crate::file::gpx::GpxTracks;
+use crate::file::tcx::parse_tcx;
 use crate::tile::{BBox, LngLat, Tile, WebMercator};
 use crate::track_stats::{TrackPoint, TrackStats};
 
@@ -316,7 +317,7 @@ where
         MediaType::Fit => Box::new(std::iter::once_with(move || {
             parse_fit(&mut reader, keep_virtual)
         })),
-        MediaType::Tcx => Box::new(std::iter::once_with(move || parse_tcx(&mut reader))),
+        MediaType::Tcx => Box::new(std::iter::once_with(move || parse_tcx(reader))),
     }
 }
 
@@ -502,82 +503,6 @@ fn parse_fit<R: Read>(reader: &mut R, keep_virtual: bool) -> Result<Option<RawAc
         title: None,
         start_time,
         tracks: MultiLineString::from(line),
-    }))
-}
-
-// FIXME: this is a mess
-fn parse_tcx<R: Read>(reader: &mut BufReader<R>) -> Result<Option<RawActivity>> {
-    // For some reason all my TCX files start with a bunch of spaces?
-    reader.fill_buf()?;
-    while let Some(&b' ') = reader.buffer().first() {
-        reader.consume(1);
-    }
-
-    let tcx = tcx::read(reader)?;
-    let Some(activities) = tcx.activities.map(|it| it.activities) else {
-        return Ok(None);
-    };
-
-    let Some(activity) = activities.first() else {
-        return Ok(None);
-    };
-
-    let start_time = activity
-        .laps
-        .first()
-        .and_then(|lap| lap.tracks.first())
-        .and_then(|track| track.trackpoints.first())
-        .map(|pt| OffsetDateTime::from_unix_timestamp(pt.time.timestamp()))
-        .transpose()
-        .context("TCX start time out of range")?;
-
-    let mut track_points = vec![];
-    let mut lines = vec![];
-
-    for lap in &activity.laps {
-        for track in &lap.tracks {
-            let mut line = vec![];
-            for pt in &track.trackpoints {
-                let Some(pos) = pt.position.as_ref() else {
-                    continue;
-                };
-
-                let point = Point::new(pos.longitude, pos.latitude);
-                line.push(point);
-
-                track_points.push(TrackPoint {
-                    point,
-                    elevation: pt.altitude_meters,
-                    timestamp: Some(pt.time.timestamp()),
-                });
-            }
-
-            if !line.is_empty() {
-                lines.push(LineString::from(line));
-            }
-        }
-    }
-
-    if lines.is_empty() {
-        return Ok(None);
-    }
-
-    let mut properties = HashMap::new();
-    if !activity.sport.trim().is_empty() {
-        properties.insert(
-            activity_type::ACTIVITY_TYPE.to_owned(),
-            activity.sport.clone().into(),
-        );
-    }
-
-    let stats = TrackStats::from_points(&track_points);
-    stats.merge_into(&mut properties);
-
-    Ok(Some(RawActivity {
-        start_time,
-        tracks: MultiLineString::new(lines),
-        title: None,
-        properties,
     }))
 }
 
