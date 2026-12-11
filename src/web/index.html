@@ -19,6 +19,7 @@
       // globalThis.INSPECT_ENABLED = {};
       // globalThis.ACTIVITY_PROPERTIES = {};
       // globalThis.GRADIENT_PRESETS = [];
+      // globalThis.MAX_ZOOM = 16;
       // $INJECT$
     </script>
 </head>
@@ -384,7 +385,7 @@
                 tiles: [options.$tileUrl],
                 tileSize: +options.size,
                 minzoom: 0,
-                maxzoom: 16,
+                maxzoom: globalThis.MAX_ZOOM,
             }).addLayer({
                 id: "hotpot",
                 type: "raster",

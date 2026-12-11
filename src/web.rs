@@ -196,7 +196,14 @@ pub fn run_blocking(addr: SocketAddr, db: Database, config: Config) -> Result<()
     Ok(())
 }
 
-async fn index(State(AppState { config, db, .. }): State<AppState>) -> impl IntoResponse {
+async fn index(
+    State(AppState {
+        config,
+        db,
+        db_config,
+        ..
+    }): State<AppState>,
+) -> impl IntoResponse {
     let index_file = StaticAsset::get("index.html").expect("missing file");
     let html = std::str::from_utf8(&index_file.data).expect("valid utf8");
     let properties = db
@@ -231,12 +238,15 @@ async fn index(State(AppState { config, db, .. }): State<AppState>) -> impl Into
             globalThis.INSPECT_ENABLED = {};
             globalThis.ACTIVITY_PROPERTIES = {};
             globalThis.GRADIENT_PRESETS = {};
+            globalThis.MAX_ZOOM = {};
         ",
             config.routes.upload,
             config.routes.render,
             config.routes.inspect,
             properties,
             gradient_presets,
+            // Tiles above the highest stored zoom level are a 404.
+            db_config.zoom_levels.iter().max().copied().unwrap_or(0),
         )
         .as_str(),
     );
