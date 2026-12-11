@@ -40,6 +40,18 @@ CREATE TABLE IF NOT EXISTS activity_tiles (
 CREATE INDEX IF NOT EXISTS activity_tiles_activity_id ON activity_tiles (activity_id);
 CREATE INDEX IF NOT EXISTS activity_tiles_zxy_coords ON activity_tiles (z, x, y, coords);
 
+-- Keys of activities which were not stored, because the same activity was
+-- already stored under the key `duplicate_of`. `kind` is how the two were
+-- matched (see `dedup::MatchKind`).
+CREATE TABLE IF NOT EXISTS duplicate_activities (
+      file         TEXT NOT NULL PRIMARY KEY
+    , duplicate_of TEXT NOT NULL
+    , kind         TEXT NOT NULL DEFAULT 'content'
+    , created_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS duplicate_activities_duplicate_of ON duplicate_activities (duplicate_of);
+
 CREATE TABLE IF NOT EXISTS strava_tokens (
       athlete_id    INTEGER PRIMARY KEY
     , access_token  TEXT    NOT NULL
@@ -57,7 +69,7 @@ enum Migration {
     Func(&'static str, fn(&rusqlite::Connection) -> Result<()>),
 }
 
-const MIGRATIONS: [Migration; 4] = [
+const MIGRATIONS: [Migration; 6] = [
     // Keep track of when activities are added to the DB separately from when
     // they occurred.
     Migration::Sql("ALTER TABLE activities ADD COLUMN created_at TEXT;"),
@@ -71,6 +83,20 @@ const MIGRATIONS: [Migration; 4] = [
     // Activity types used to be stored however each source spelled them, and
     // not at all for FIT files.
     Migration::Func("normalize_activity_types", normalize_activity_types),
+    // A hash of each activity's points, to spot the same activity under
+    // another key (see `dedup::content_hash`). Rows which were stored before
+    // this have none, and can't be given one: the points aren't kept.
+    Migration::Sql(
+        "ALTER TABLE activities ADD COLUMN content_hash TEXT; \
+         CREATE INDEX activities_content_hash ON activities (content_hash);",
+    ),
+    // A summary of each recording, to spot the same one after another program
+    // has re-exported it (see `dedup::Signature`). It starts with the time of
+    // the first point, so the index finds what started at the same moment.
+    Migration::Sql(
+        "ALTER TABLE activities ADD COLUMN track_signature BLOB; \
+         CREATE INDEX activities_track_signature ON activities (track_signature);",
+    ),
 ];
 
 /// Give every stored activity its canonical `activity_type`, the same way
@@ -193,7 +219,12 @@ impl Database {
 
     pub fn reset_activities(&self) -> Result<()> {
         let conn = self.connection()?;
-        conn.execute_batch("DELETE FROM activities; DELETE FROM activity_tiles; VACUUM;")?;
+        conn.execute_batch(
+            "DELETE FROM activities; \
+             DELETE FROM activity_tiles; \
+             DELETE FROM duplicate_activities; \
+             VACUUM;",
+        )?;
         tracing::info!("database reset");
 
         Ok(())
@@ -282,6 +313,9 @@ pub struct Config {
     pub activity_mask: Vec<ActivityMask>,
     /// Never fetch activities occurring before this date.
     pub fetch_cutoff: Option<Date>,
+    /// Also skip an activity which isn't a point for point copy of one
+    /// already stored, but is the same recording by `dedup::Signature`.
+    pub near_duplicates: bool,
 }
 
 impl Config {
@@ -307,6 +341,7 @@ impl Config {
                 "tile_extent" => cfg.tile_extent = value.parse()?,
                 "trim_dist" => cfg.trim_dist = value.parse()?,
                 "activity_masks" => cfg.activity_mask = serde_json::from_str(&value)?,
+                "near_duplicates" => cfg.near_duplicates = value.parse()?,
                 "fetch_cutoff" => {
                     cfg.fetch_cutoff = Some(Date::parse(&value, YYYY_MM_DD)?);
                 }
@@ -330,6 +365,7 @@ impl Config {
         stmt.execute(params!["tile_extent", &self.tile_extent])?;
         stmt.execute(params!["trim_dist", &self.trim_dist])?;
         stmt.execute(params!["activity_masks", &activity_masks])?;
+        stmt.execute(params!["near_duplicates", self.near_duplicates.to_string()])?;
         if let Some(cutoff) = self.fetch_cutoff {
             stmt.execute(params!["fetch_cutoff", cutoff.format(YYYY_MM_DD)?])?;
         }
@@ -355,6 +391,7 @@ impl Default for Config {
             trim_dist: DEFAULT_TRIM_DIST,
             activity_mask: vec![],
             fetch_cutoff: None,
+            near_duplicates: false,
         }
     }
 }
@@ -452,6 +489,22 @@ pub struct ActivityInfo {
     tile_count: usize,
 }
 
+/// A key which was not imported, and the activity it's a copy of.
+#[derive(Debug, serde::Serialize)]
+pub struct DuplicateInfo {
+    pub file_name: String,
+    pub duplicate_of: String,
+    /// How the two were matched: `content` for the same content hash, `near`
+    /// for the same recording with slightly different points.
+    pub kind: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
+    /// Title and start time of the activity which was kept.
+    pub title: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub start_time: Option<OffsetDateTime>,
+}
+
 impl Database {
     pub fn activity_count(&self, filter: &ActivityFilter) -> Result<usize, anyhow::Error> {
         let mut params = vec![];
@@ -508,6 +561,31 @@ impl Database {
             });
         }
 
+        Ok(info)
+    }
+
+    /// Every key which was skipped as a duplicate, oldest first.
+    pub fn duplicate_info(&self) -> Result<Vec<DuplicateInfo>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.file, d.duplicate_of, d.kind, d.created_at, a.title, a.start_time \
+             FROM duplicate_activities d \
+             LEFT JOIN activities a ON (a.file = d.duplicate_of) \
+             ORDER BY d.created_at, d.file",
+        )?;
+
+        let info = stmt
+            .query_map([], |row| {
+                Ok(DuplicateInfo {
+                    file_name: row.get(0)?,
+                    duplicate_of: row.get(1)?,
+                    kind: row.get(2)?,
+                    created_at: row.get(3)?,
+                    title: row.get(4)?,
+                    start_time: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(info)
     }
 
@@ -605,6 +683,12 @@ mod tests {
     /// Schema version before the `normalize_activity_types` migration.
     const PREVIOUS_VERSION: usize = 3;
 
+    /// Schema version before the `content_hash` migration.
+    const HASH_VERSION: usize = 4;
+
+    /// Schema version before the `track_signature` migration.
+    const SIGNATURE_VERSION: usize = 5;
+
     fn insert(conn: &rusqlite::Connection, file: &str, properties: &Value) {
         conn.execute(
             "INSERT INTO activities (file, properties) VALUES (?, jsonb(?))",
@@ -640,26 +724,60 @@ mod tests {
             .unwrap()
     }
 
-    /// A database as an older hotpot left it: at the previous schema
-    /// version, holding these rows.
-    fn old_database(rows: &[(&str, Value)]) -> rusqlite::Connection {
+    /// Take a current database back to how an older hotpot left it, at
+    /// `version`: undo the later migrations which a second run would trip
+    /// over, and wind back `user_version`.
+    fn downgrade(conn: &rusqlite::Connection, version: usize) {
+        assert!(version < MIGRATIONS.len());
+        if version <= SIGNATURE_VERSION {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS activities_track_signature; \
+                 ALTER TABLE activities DROP COLUMN track_signature;",
+            )
+            .unwrap();
+        }
+        if version <= HASH_VERSION {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS activities_content_hash; \
+                 ALTER TABLE activities DROP COLUMN content_hash;",
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+    }
+
+    /// A database as an older hotpot left it: at schema `version`, holding
+    /// these rows.
+    fn database_at(version: usize, rows: &[(&str, Value)]) -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         apply_schema(&mut conn).unwrap();
         for (file, props) in rows {
             insert(&conn, file, props);
         }
-        conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
-            .unwrap();
+        downgrade(&conn, version);
         conn
     }
 
+    fn old_database(rows: &[(&str, Value)]) -> rusqlite::Connection {
+        database_at(PREVIOUS_VERSION, rows)
+    }
+
     #[test]
-    fn test_normalize_migration_is_last() {
-        assert_eq!(MIGRATIONS.len(), PREVIOUS_VERSION + 1);
+    fn test_migration_order() {
+        // Existing entries never move: `user_version` counts them.
         assert!(matches!(
-            MIGRATIONS.last(),
-            Some(Migration::Func("normalize_activity_types", _))
+            MIGRATIONS[PREVIOUS_VERSION],
+            Migration::Func("normalize_activity_types", _)
         ));
+        assert!(matches!(
+            MIGRATIONS[HASH_VERSION],
+            Migration::Sql(sql) if sql.contains("content_hash")
+        ));
+        assert!(matches!(
+            MIGRATIONS[SIGNATURE_VERSION],
+            Migration::Sql(sql) if sql.contains("track_signature")
+        ));
+        assert_eq!(MIGRATIONS.len(), SIGNATURE_VERSION + 1);
     }
 
     #[test]
@@ -803,8 +921,7 @@ mod tests {
         assert_eq!(dump(&conn), migrated);
 
         // ...and nor does the migration itself, if it were to run again.
-        conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
-            .unwrap();
+        downgrade(&conn, PREVIOUS_VERSION);
         apply_schema(&mut conn).unwrap();
         assert_eq!(dump(&conn), migrated);
         assert_eq!(version(&conn), MIGRATIONS.len());
@@ -866,8 +983,7 @@ mod tests {
                 };
                 insert(&conn, &format!("file-{i}"), &props);
             }
-            conn.pragma_update(None, "user_version", PREVIOUS_VERSION)
-                .unwrap();
+            downgrade(&conn, PREVIOUS_VERSION);
         }
 
         let count = |db: &Database, filter: &str| {
@@ -906,6 +1022,37 @@ mod tests {
             .values
             .iter()
             .map(|v| (v.value.clone(), v.count))
+            .collect()
+    }
+
+    fn columns(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('activities')")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn has_hash_index(conn: &rusqlite::Connection) -> bool {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_index_list('activities') \
+             WHERE name = 'activities_content_hash'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    }
+
+    fn hashes(conn: &rusqlite::Connection) -> Vec<(String, Option<String>)> {
+        let mut stmt = conn
+            .prepare("SELECT file, content_hash FROM activities ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
             .collect()
     }
 
@@ -1062,5 +1209,158 @@ mod tests {
         }
 
         assert_eq!(db.activity_count(&all).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_migration_adds_content_hash() {
+        let rows = [
+            ("/data/a.gpx", json!({"activity_type": "cycling"})),
+            ("upload:b.fit", json!({})),
+            ("strava:1", json!({"n": 1})),
+        ];
+        let mut conn = database_at(HASH_VERSION, &rows);
+        assert!(!columns(&conn).contains(&"content_hash".to_owned()));
+        assert!(!has_hash_index(&conn));
+        let before = dump(&conn);
+
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(columns(&conn).contains(&"content_hash".to_owned()));
+        assert!(has_hash_index(&conn));
+
+        // The rows are as they were, and have no hash: there's nothing
+        // left to work one out from.
+        assert_eq!(dump(&conn), before);
+        let expected: Vec<_> = rows.iter().map(|(f, _)| (f.to_string(), None)).collect();
+        assert_eq!(hashes(&conn), expected);
+
+        // The index covers the column a lookup by hash goes through.
+        let found: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM activities INDEXED BY activities_content_hash \
+                 WHERE content_hash = 'x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 0);
+
+        // Starting up again changes nothing, and doesn't fail on the
+        // column already being there.
+        conn.execute(
+            "UPDATE activities SET content_hash = 'v1:abc' WHERE file = 'strava:1'",
+            [],
+        )
+        .unwrap();
+        let migrated = hashes(&conn);
+        apply_schema(&mut conn).unwrap();
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(hashes(&conn), migrated);
+        assert_eq!(dump(&conn), before);
+        assert_eq!(version(&conn), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn test_content_hash_migration_from_oldest_version() {
+        // Every migration in turn, from a database which has had none.
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO activities (file, properties) VALUES ('a', '{\"sport\": \"hiking\"}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(version(&conn), 0);
+
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(has_hash_index(&conn));
+        assert_eq!(hashes(&conn), [("a".to_owned(), None)]);
+        assert_eq!(properties(&conn, "a")["activity_type"], "hiking");
+    }
+
+    #[test]
+    fn test_content_hash_migration_on_file_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+
+        {
+            let db = Database::new(&path).unwrap();
+            let conn = db.connection().unwrap();
+            for i in 0..100 {
+                insert(&conn, &format!("file-{i}"), &json!({"n": i}));
+            }
+            downgrade(&conn, HASH_VERSION);
+        }
+
+        let db = Database::open(&path).unwrap();
+        let conn = db.connection().unwrap();
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(has_hash_index(&conn));
+        assert_eq!(hashes(&conn).len(), 100);
+        assert!(hashes(&conn).iter().all(|(_, hash)| hash.is_none()));
+        drop(conn);
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(version(&db.connection().unwrap()), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn test_migration_adds_track_signature() {
+        let rows = [("/data/a.gpx", json!({})), ("strava:1", json!({"n": 1}))];
+        let mut conn = database_at(SIGNATURE_VERSION, &rows);
+        conn.execute("UPDATE activities SET content_hash = 'v1:abc'", [])
+            .unwrap();
+        assert!(columns(&conn).contains(&"content_hash".to_owned()));
+        assert!(!columns(&conn).contains(&"track_signature".to_owned()));
+        let before = (dump(&conn), hashes(&conn));
+
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(version(&conn), SIGNATURE_VERSION + 1);
+        assert_eq!(version(&conn), MIGRATIONS.len());
+        assert!(columns(&conn).contains(&"track_signature".to_owned()));
+        assert_eq!((dump(&conn), hashes(&conn)), before);
+
+        let signatures = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row(
+                "SELECT count(track_signature) FROM activities \
+                 INDEXED BY activities_track_signature \
+                 WHERE track_signature >= x'00'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(signatures(&conn), 0, "old rows have none");
+
+        // Starting up again is a no-op.
+        conn.execute(
+            "UPDATE activities SET track_signature = x'0102' WHERE file = 'strava:1'",
+            [],
+        )
+        .unwrap();
+        apply_schema(&mut conn).unwrap();
+        apply_schema(&mut conn).unwrap();
+        assert_eq!(signatures(&conn), 1);
+        assert_eq!((dump(&conn), hashes(&conn)), before);
+        assert_eq!(version(&conn), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn test_near_duplicates_config_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+
+        let db = Database::new(&path).unwrap();
+        let mut config = db.load_config().unwrap();
+        assert!(!config.near_duplicates, "off unless asked for");
+
+        config.near_duplicates = true;
+        db.save_config(&config).unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert!(db.load_config().unwrap().near_duplicates);
     }
 }

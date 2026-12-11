@@ -656,6 +656,8 @@ async fn upload_activity(
         return (StatusCode::UNAUTHORIZED, "bad token");
     }
 
+    let mut any_added = false;
+
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -697,6 +699,7 @@ async fn upload_activity(
 
         // A GPX file can hold several tracks, each stored as its own activity.
         let mut added = 0;
+        let mut duplicates = 0;
         for (index, activity) in activity::read_all(reader, media_type, comp, false).enumerate() {
             let activity = match activity {
                 Ok(Some(activity)) => activity,
@@ -709,21 +712,38 @@ async fn upload_activity(
 
             let activity_id = activity::track_key(&format!("upload:{}", file_name), index);
 
-            if let Err(err) = db.connection().and_then(|mut conn| {
-                activity::upsert(&mut conn, &activity_id, activity, &db_config)
+            match db.connection().and_then(|mut conn| {
+                activity::upsert_unique(&mut conn, &activity_id, activity, &db_config)
             }) {
-                tracing::error!("failed to insert activity: {:?}", err);
-                return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
+                Ok(activity::Upserted::Duplicate { of, .. }) => {
+                    tracing::info!(
+                        file = activity_id,
+                        duplicate_of = of,
+                        "not added, duplicate of another activity"
+                    );
+                    duplicates += 1;
+                }
+                Ok(_) => added += 1,
+                Err(err) => {
+                    tracing::error!("failed to insert activity: {:?}", err);
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
+                }
             }
-            added += 1;
         }
 
-        if added == 0 {
+        if added == 0 && duplicates == 0 {
             return (StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file");
         }
+        any_added |= added > 0;
     }
 
-    (StatusCode::OK, "activity added")
+    // A file which is already here under another name isn't an error: what
+    // was asked for is true, the activity is on the map.
+    if any_added {
+        (StatusCode::OK, "activity added")
+    } else {
+        (StatusCode::OK, "duplicate activity, not added")
+    }
 }
 
 /// Number of days a fetch looks back for new activities when `?lookback` is not
@@ -1130,5 +1150,118 @@ mod tests {
 
         let (status, _) = get("key=activity_type&filter=%28").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    fn upload_router(db: Database) -> Router {
+        Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: true,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(db)
+        .unwrap()
+    }
+
+    fn gpx(tracks: &[u32]) -> String {
+        let mut xml = String::from("<gpx>");
+        for seed in tracks {
+            xml.push_str("<trk><trkseg>");
+            for i in 0..10 {
+                let lat = 52.5 + f64::from(*seed) * 0.01 + f64::from(i) * 0.0003;
+                xml.push_str(&format!("<trkpt lat=\"{lat}\" lon=\"13.4\"></trkpt>"));
+            }
+            xml.push_str("</trkseg></trk>");
+        }
+        xml.push_str("</gpx>");
+        xml
+    }
+
+    async fn upload(router: &Router, file_name: &str, content: &str) -> (StatusCode, String) {
+        let body = format!(
+            "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n{content}\r\n--XX--\r\n"
+        );
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XX")
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_upload_of_a_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+        let router = upload_router(Database::new(&path).unwrap());
+        let db = Database::open(&path).unwrap();
+
+        let files = || -> Vec<String> {
+            let conn = db.connection().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT file FROM activities ORDER BY file")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let duplicates = || db.duplicate_info().unwrap();
+        let ok = |message: &str| (StatusCode::OK, message.to_owned());
+
+        assert_eq!(
+            upload(&router, "a.gpx", &gpx(&[1])).await,
+            ok("activity added")
+        );
+
+        // The same name again replaces it, as it always has.
+        assert_eq!(
+            upload(&router, "a.gpx", &gpx(&[1])).await,
+            ok("activity added")
+        );
+        assert_eq!(files(), ["upload:a.gpx"]);
+        assert!(duplicates().is_empty());
+
+        // The same activity under another name is fine by the client, but
+        // isn't stored.
+        assert_eq!(
+            upload(&router, "b.gpx", &gpx(&[1])).await,
+            ok("duplicate activity, not added")
+        );
+        assert_eq!(files(), ["upload:a.gpx"]);
+        let dups = duplicates();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].file_name, "upload:b.gpx");
+        assert_eq!(dups[0].duplicate_of, "upload:a.gpx");
+        assert_eq!(dups[0].kind, "content");
+
+        // A file with something new in it counts as added.
+        assert_eq!(
+            upload(&router, "c.gpx", &gpx(&[1, 2])).await,
+            ok("activity added")
+        );
+        assert_eq!(files(), ["upload:a.gpx", "upload:c.gpx#2"]);
+        assert_eq!(duplicates().len(), 2);
+
+        // A file with nothing readable is still an error.
+        assert_eq!(
+            upload(&router, "d.gpx", "<gpx></gpx>").await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }

@@ -79,6 +79,14 @@ struct ActivitiesCmdArgs {
     /// Print count of matching activities rather than printing them out
     #[arg(short = 'c', long = "count", default_value = "false")]
     print_count: bool,
+
+    /// List what was skipped at import as a duplicate, rather than activities
+    ///
+    /// One JSON object per line: the name which was skipped, and the name,
+    /// title, and start time of the identical activity which was kept.
+    /// Filters do not apply.
+    #[arg(long, default_value = "false")]
+    duplicates: bool,
 }
 
 #[derive(Args)]
@@ -114,6 +122,25 @@ struct ImportCmdArgs {
     /// type they have.
     #[arg(long, value_name = "TYPE", value_parser = parse_activity_type)]
     activity_type: Option<String>,
+
+    /// Also skip activities which are the same recording as one already
+    /// imported, but not point for point (eg: a FIT file and a GPX export
+    /// made from it).
+    ///
+    /// Two activities match if they start and end at the same second and
+    /// place, are the same length, and pass through the same places. Exact
+    /// copies are always skipped, with or without this.
+    ///
+    /// Like `--trim`, the choice is stored, and applies to later imports,
+    /// uploads, and fetches. Turn it off with `--near-duplicates=false`.
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    near_duplicates: Option<bool>,
 
     /// Import virtual and indoor activities rather than skipping them.
     ///
@@ -493,8 +520,22 @@ fn command_activity_info(global: GlobalOpts, args: ActivitiesCmdArgs) -> Result<
         after,
         filter,
         print_count,
+        duplicates,
     } = args;
     let db = global.database_ro()?;
+
+    if duplicates {
+        let info = db.duplicate_info()?;
+        if print_count {
+            println!("{}", info.len());
+        } else {
+            for dup in info {
+                println!("{}", serde_json::to_string(&dup)?);
+            }
+        }
+        return Ok(());
+    }
+
     let filter = ActivityFilter::new(before, after, filter);
 
     if print_count {
@@ -519,12 +560,18 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         trim,
         activity_type,
         keep_virtual,
+        near_duplicates,
     } = args;
     let db = global.database()?;
     let mut config = db.load_config()?;
 
     if let Some(trim) = trim {
         config.trim_dist = trim;
+        db.save_config(&config)?;
+    }
+
+    if let Some(near_duplicates) = near_duplicates {
+        config.near_duplicates = near_duplicates;
         db.save_config(&config)?;
     }
 
@@ -546,7 +593,8 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         keep_virtual,
         activity_type,
     };
-    activity::import_path(&path, &db, &config, &prop_source, &options)
+    activity::import_path(&path, &db, &config, &prop_source, &options)?;
+    Ok(())
 }
 
 fn command_render_tile(global: GlobalOpts, args: TileCmdArgs) -> Result<()> {

@@ -14,7 +14,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::activity;
-use crate::activity::RawActivity;
+use crate::activity::{RawActivity, Upserted};
 use crate::db::{self, Database};
 use crate::external::unwrap_response;
 use crate::track_stats::METERS_PER_SEC_TO_KMH;
@@ -454,13 +454,20 @@ async fn receive_webhook(
 
     let activity_id = activity.id;
     match store_activity(&db, &db_config, activity) {
-        Ok(true) => {
+        Ok(Stored::Added) => {
             tracing::info!("Imported Strava activity {} via webhook", activity_id);
             (StatusCode::OK, "added!")
         }
-        Ok(false) => {
+        Ok(Stored::Virtual) => {
             tracing::info!("Skipping virtual Strava activity {}", activity_id);
             (StatusCode::NO_CONTENT, "skipped")
+        }
+        Ok(Stored::Duplicate(of)) => {
+            tracing::info!(
+                "Skipping Strava activity {}, duplicate of {of}",
+                activity_id
+            );
+            (StatusCode::OK, "duplicate")
         }
         Err(e) => {
             tracing::error!("error writing activity: {}", e);
@@ -469,13 +476,22 @@ async fn receive_webhook(
     }
 }
 
-/// Write an activity fetched from the API to the database. Returns `false` if
-/// it was skipped for being a virtual activity.
+/// What became of an activity fetched from the API.
+#[derive(Debug, PartialEq)]
+enum Stored {
+    Added,
+    /// Skipped for being a virtual activity.
+    Virtual,
+    /// Skipped: the activity under this key is the same one.
+    Duplicate(String),
+}
+
+/// Write an activity fetched from the API to the database.
 fn store_activity(
     db: &Database,
     db_config: &db::Config,
     activity: SummaryActivity,
-) -> Result<bool> {
+) -> Result<Stored> {
     let polyline = polyline::decode_polyline(&activity.map.polyline, 5)
         .map_err(|e| anyhow!("invalid polyline: {e}"))?;
     let properties = activity.properties();
@@ -487,11 +503,11 @@ fn store_activity(
         .and_then(|t| t.as_str())
         .is_some_and(|ty| ty.starts_with("Virtual"))
     {
-        return Ok(false);
+        return Ok(Stored::Virtual);
     }
 
     let mut conn = db.connection()?;
-    activity::upsert(
+    let upserted = activity::upsert_unique(
         &mut conn,
         &format!("strava:{}", activity.id),
         RawActivity {
@@ -499,11 +515,17 @@ fn store_activity(
             start_time: Some(activity.start_date),
             tracks: MultiLineString::from(polyline),
             properties,
+            // A polyline has no times, and far fewer points than the
+            // recording it came from.
+            point_times: None,
         },
         db_config,
     )?;
 
-    Ok(true)
+    Ok(match upserted {
+        Upserted::Duplicate { of, .. } => Stored::Duplicate(of),
+        _ => Stored::Added,
+    })
 }
 
 #[cfg(test)]
@@ -537,11 +559,13 @@ mod tests {
         let config = db.load_config().unwrap();
 
         let valid = "_p~iF~ps|U_ulLnnqC_mqNvxq`@";
-        assert!(store_activity(&db, &config, summary_activity("Ride", valid)).unwrap());
+        let added = store_activity(&db, &config, summary_activity("Ride", valid));
+        assert_eq!(added.unwrap(), Stored::Added);
         assert_eq!(count_activities(&db), 1);
 
         let skipped = store_activity(&db, &config, summary_activity("VirtualRide", valid));
-        assert!(!skipped.unwrap());
+        assert_eq!(skipped.unwrap(), Stored::Virtual);
+        assert_eq!(count_activities(&db), 1);
     }
 
     #[test]

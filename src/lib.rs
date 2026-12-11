@@ -2,6 +2,7 @@ pub mod activity;
 pub mod activity_type;
 pub mod date;
 pub mod db;
+pub mod dedup;
 pub mod export;
 pub mod external;
 pub mod file;

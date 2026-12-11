@@ -33,7 +33,7 @@ use crate::activity_type;
 use crate::file::xml::{
     FreeText, MAX_DEPTH, Pushback, Utf8, parse_time, read_free_text, resolve_entity,
 };
-use crate::track_stats::{TrackPoint, TrackStats};
+use crate::track_stats::{TrackPoint, TrackStats, time_range};
 
 /// Elements which hold only user-typed text, wherever they appear.
 fn is_free_text(tag: &[u8]) -> bool {
@@ -366,6 +366,7 @@ impl TcxMachine {
             title: None,
             start_time,
             tracks: MultiLineString::new(self.lines),
+            point_times: time_range(&self.points),
             properties,
         }))
     }

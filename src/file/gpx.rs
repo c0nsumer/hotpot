@@ -28,7 +28,7 @@ use crate::activity_type;
 use crate::file::xml::{
     FreeText, MAX_DEPTH, Pushback, Utf8, parse_time, read_free_text, unescape_free_text,
 };
-use crate::track_stats::{TrackPoint, TrackStats};
+use crate::track_stats::{TrackPoint, TrackStats, time_range};
 
 /// Elements which hold only text, per the GPX schema, wherever they appear.
 fn is_free_text(tag: &[u8]) -> bool {
@@ -296,6 +296,7 @@ impl GpxMachine {
             start_time,
             tracks: MultiLineString::new(lines),
             properties,
+            point_times: time_range(&points),
         }))
     }
 }
