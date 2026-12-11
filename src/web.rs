@@ -352,11 +352,13 @@ async fn get_activity_count(
     Query(filter): Query<FilterParams>,
     Query(_style): Query<StyleParams>,
 ) -> impl IntoResponse {
-    let num_activities = db
-        .activity_count(&filter.into())
-        .expect("failed to count activities");
-
-    (StatusCode::OK, num_activities.to_string()).into_response()
+    match db.activity_count(&filter.into()) {
+        Ok(num_activities) => (StatusCode::OK, num_activities.to_string()).into_response(),
+        Err(err) => {
+            tracing::error!("failed to count activities: {:?}", err);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 async fn get_activities_inspect(
@@ -384,27 +386,30 @@ async fn get_activities_inspect(
         return (StatusCode::BAD_REQUEST, "radius out of bounds").into_response();
     }
 
-    match inspect::activities_at(
-        &db,
-        &db_config,
-        &filter.into(),
-        center,
-        params.radius,
-        params.zoom,
-    )
-    .and_then(|geojson| Ok(serde_json::to_vec(&geojson)?))
-    {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/geo+json")],
-            body,
+    blocking_response(move || {
+        match inspect::activities_at(
+            &db,
+            &db_config,
+            &filter.into(),
+            center,
+            params.radius,
+            params.zoom,
         )
-            .into_response(),
-        Err(err) => {
-            tracing::error!("error looking up activities: {:?}", err);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        .and_then(|geojson| Ok(serde_json::to_vec(&geojson)?))
+        {
+            Ok(body) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/geo+json")],
+                body,
+            )
+                .into_response(),
+            Err(err) => {
+                tracing::error!("error looking up activities: {:?}", err);
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
         }
-    }
+    })
+    .await
 }
 
 async fn render_viewport(
@@ -435,36 +440,39 @@ async fn render_viewport(
 
     let filter = ActivityFilter::from(filter);
 
-    let etag = match check_etag(&db, &headers) {
-        Ok(etag) => etag,
-        Err(status) => return status.into_response(),
-    };
+    blocking_response(move || {
+        let etag = match check_etag(&db, &headers) {
+            Ok(etag) => etag,
+            Err(status) => return status.into_response(),
+        };
 
-    let gradient = match style.gradient() {
-        Ok(value) => value,
-        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
-    };
+        let gradient = match style.gradient() {
+            Ok(value) => value,
+            Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+        };
 
-    raster::render_view(
-        viewport,
-        gradient,
-        params.width,
-        params.height,
-        &filter,
-        &db,
-        &db_config,
-    )
-    .and_then(|png| {
-        Ok(cached_response(StatusCode::OK, &etag)
-            .header(header::CONTENT_TYPE, "image/png")
-            .body(png)?
-            .into_parts()
-            .into_response())
+        raster::render_view(
+            viewport,
+            gradient,
+            params.width,
+            params.height,
+            &filter,
+            &db,
+            &db_config,
+        )
+        .and_then(|png| {
+            Ok(cached_response(StatusCode::OK, &etag)
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(png)?
+                .into_parts()
+                .into_response())
+        })
+        .unwrap_or_else(|err| {
+            tracing::error!("error rendering tile: {:?}", err);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
     })
-    .unwrap_or_else(|err| {
-        tracing::error!("error rendering tile: {:?}", err);
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })
+    .await
 }
 
 async fn render_tile(
@@ -479,31 +487,52 @@ async fn render_tile(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let etag = match check_etag(&db, &headers) {
-        Ok(etag) => etag,
-        Err(status) => return status.into_response(),
-    };
+    blocking_response(move || {
+        let etag = match check_etag(&db, &headers) {
+            Ok(etag) => etag,
+            Err(status) => return status.into_response(),
+        };
 
-    let tile = Tile::new(x, y_param.y, z);
-    let gradient = match style.gradient() {
-        Ok(value) => value,
-        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
-    };
+        let Some(tile) = Tile::checked(x, y_param.y, z) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
 
-    raster::rasterize_tile(tile, y_param.tile_size, &filter.into(), &db, &db_config)
-        .and_then(|raster| match raster {
-            Some(raster) => Ok(cached_response(StatusCode::OK, &etag)
-                .header(header::CONTENT_TYPE, "image/png")
-                .body(raster.encode_png(gradient))?
-                .into_parts()
-                .into_response()),
-            None => Ok(cached_response(StatusCode::NO_CONTENT, &etag)
-                .body(Body::empty())
-                .unwrap()
-                .into_response()),
-        })
+        let gradient = match style.gradient() {
+            Ok(value) => value,
+            Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+        };
+
+        raster::rasterize_tile(tile, y_param.tile_size, &filter.into(), &db, &db_config)
+            .and_then(|raster| match raster {
+                Some(raster) => Ok(cached_response(StatusCode::OK, &etag)
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(raster.encode_png(gradient))?
+                    .into_parts()
+                    .into_response()),
+                None => Ok(cached_response(StatusCode::NO_CONTENT, &etag)
+                    .body(Body::empty())
+                    .unwrap()
+                    .into_response()),
+            })
+            .unwrap_or_else(|err| {
+                tracing::error!("error rendering tile: {:?}", err);
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            })
+    })
+    .await
+}
+
+/// Run blocking work (SQLite queries, rasterizing, PNG encoding) on tokio's
+/// blocking thread pool, so it doesn't stall the async worker threads that
+/// every other connection shares.
+async fn blocking_response<F>(work: F) -> Response
+where
+    F: FnOnce() -> Response + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
         .unwrap_or_else(|err| {
-            tracing::error!("error rendering tile: {:?}", err);
+            tracing::error!("request handler failed: {:?}", err);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })
 }
@@ -582,7 +611,16 @@ async fn upload_activity(
         return (StatusCode::UNAUTHORIZED, "bad token");
     }
 
-    while let Some(field) = multipart.next_field().await.expect("to get form field") {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!("invalid multipart upload: {}", err);
+                return (err.status(), "invalid multipart body");
+            }
+        };
+
         if field.name() != Some("file") {
             continue;
         }
@@ -603,7 +641,13 @@ async fn upload_activity(
             comp
         );
 
-        let bytes = field.bytes().await.unwrap();
+        let bytes = match field.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!("failed to read uploaded file: {}", err);
+                return (err.status(), "invalid multipart body");
+            }
+        };
         let reader = Cursor::new(bytes);
 
         // A GPX file can hold several tracks, each stored as its own activity.
@@ -729,6 +773,94 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn test_activity_count_database_error_is_500() {
+        let db = Database::memory().expect("db create");
+        let conn = db.connection().expect("db connection");
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: false,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(db)
+        .unwrap();
+
+        let count = || async {
+            let request = axum::http::Request::builder()
+                .uri("/api/activity-count")
+                .body(Body::empty())
+                .unwrap();
+            router.clone().oneshot(request).await.unwrap().status()
+        };
+
+        assert_eq!(count().await, StatusCode::OK);
+
+        // Make every query fail.
+        conn.execute("DROP TABLE activities", []).unwrap();
+        assert_eq!(count().await, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_malformed_upload_is_rejected() {
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: false,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: true,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(Database::memory().expect("db create"))
+        .unwrap();
+
+        let file_field = "--X\r\nContent-Disposition: form-data; name=\"file\"; \
+                          filename=\"a.fit\"\r\n\r\n";
+
+        let mut too_large = file_field.as_bytes().to_vec();
+        too_large.resize(16 * 1024 * 1024, 0);
+        too_large.extend_from_slice(b"\r\n--X--\r\n");
+
+        let cases: [(&str, Vec<u8>, StatusCode); 4] = [
+            ("no parts", b"garbage".to_vec(), StatusCode::BAD_REQUEST),
+            (
+                "truncated in a field",
+                format!("{file_field}truncated").into_bytes(),
+                StatusCode::BAD_REQUEST,
+            ),
+            ("over body limit", too_large, StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                "not an activity",
+                format!("{file_field}junk\r\n--X--\r\n").into_bytes(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ];
+
+        for (name, body, expected) in cases {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/upload")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=X")
+                .body(Body::from(body))
+                .unwrap();
+
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_tile_caching() {
         let db = Database::memory().expect("db create");
         let conn = db.connection().expect("db connection");
@@ -782,5 +914,50 @@ mod tests {
 
         let etag2 = response.headers().get(header::ETAG).unwrap().clone();
         assert_ne!(etag, etag2);
+    }
+
+    #[tokio::test]
+    async fn test_out_of_range_tile_is_not_found() {
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: false,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(Database::memory().expect("db create"))
+        .unwrap();
+
+        // `(uri, expected status)`. Stored zoom levels stop at 16.
+        let cases = [
+            ("/tile/2/3/3", StatusCode::NO_CONTENT),
+            ("/tile/2/4/0", StatusCode::NOT_FOUND),
+            ("/tile/2/0/4", StatusCode::NOT_FOUND),
+            ("/tile/0/1/0", StatusCode::NOT_FOUND),
+            ("/tile/16/4294967295/4294967295", StatusCode::NOT_FOUND),
+            ("/tile/17/0/0", StatusCode::NOT_FOUND),
+            ("/tile/255/0/0", StatusCode::NOT_FOUND),
+            ("/tile/2/0/0@2x", StatusCode::NO_CONTENT),
+            ("/tile/2/0/4@2x", StatusCode::NOT_FOUND),
+            ("/tile/2/0/0@3x", StatusCode::BAD_REQUEST),
+            ("/tile/2/0/-1", StatusCode::BAD_REQUEST),
+            ("/tile/256/0/0", StatusCode::BAD_REQUEST),
+        ];
+
+        for (uri, expected) in cases {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{uri}");
+        }
     }
 }

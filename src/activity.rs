@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -210,6 +211,33 @@ pub enum Compression {
     Gzip,
 }
 
+/// Largest activity file we'll read, measured after decompression. Real
+/// activity files are a few MB at most, while a few KB of gzip can expand to
+/// gigabytes.
+///
+/// An uncompressed GPX file is exempt. It's parsed as a stream, one track at
+/// a time, so its size on disk doesn't decide how much memory it needs, and a
+/// multi-track export can legitimately run to gigabytes.
+pub const MAX_ACTIVITY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Fails with an error, rather than reporting EOF, once more than `remaining`
+/// bytes have been read. A silent EOF would import a truncated activity.
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| std::io::Error::other("activity file too large"))?;
+        Ok(n)
+    }
+}
+
 /// The activities in one file, in file order. Each item is one activity:
 /// `Ok(None)` is an activity to skip (no track data, virtual), and `Err` is
 /// one which couldn't be read.
@@ -241,9 +269,26 @@ pub fn read_all<R>(rdr: R, kind: MediaType, comp: Compression) -> Activities
 where
     R: Read + Send + 'static,
 {
-    let mut reader: BufReader<Box<dyn Read + Send>> = BufReader::new(match comp {
+    read_all_limited(rdr, kind, comp, MAX_ACTIVITY_BYTES)
+}
+
+fn read_all_limited<R>(rdr: R, kind: MediaType, comp: Compression, max_bytes: u64) -> Activities
+where
+    R: Read + Send + 'static,
+{
+    let max_bytes = match (&kind, &comp) {
+        (MediaType::Gpx, Compression::None) => u64::MAX,
+        _ => max_bytes,
+    };
+
+    let decompressed: Box<dyn Read + Send> = match comp {
         Compression::None => Box::new(rdr),
         Compression::Gzip => Box::new(GzDecoder::new(rdr)),
+    };
+
+    let mut reader = BufReader::new(LimitedReader {
+        inner: decompressed,
+        remaining: max_bytes,
     });
 
     match kind {
@@ -260,6 +305,21 @@ where
     R: Read + Send + 'static,
 {
     read_all(rdr, kind, comp).next().unwrap_or(Ok(None))
+}
+
+#[cfg(test)]
+fn read_limited<R>(
+    rdr: R,
+    kind: MediaType,
+    comp: Compression,
+    max_bytes: u64,
+) -> Result<Option<RawActivity>>
+where
+    R: Read + Send + 'static,
+{
+    read_all_limited(rdr, kind, comp, max_bytes)
+        .next()
+        .unwrap_or(Ok(None))
 }
 
 /// Read every activity in the file at `p`. Unsupported file types have none.
@@ -317,7 +377,10 @@ fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
             FitObject::Header(_) | FitObject::DefinitionMessage(_) => continue,
         };
 
-        let data = fit_stream.decode_message(msg)?;
+        // fitparser panics (in chrono) on a timestamp field holding a value far
+        // outside the representable date range, so contain that here.
+        let data = catch_unwind(AssertUnwindSafe(|| fit_stream.decode_message(msg)))
+            .map_err(|_| anyhow!("FIT decoder panicked on malformed message"))??;
         match data.kind() {
             // There's one FileId block per file and one or more sessions.
             // Currently not really supporting the concept of multi-session
@@ -398,11 +461,16 @@ fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
     let stats = TrackStats::from_points(&track_points);
     stats.merge_into(&mut properties);
 
+    let start_time = start_time
+        .map(OffsetDateTime::from_unix_timestamp)
+        .transpose()
+        .context("FIT start time out of range")?;
+
     let line: Vec<_> = track_points.iter().map(|pt| pt.point).collect();
     Ok(Some(RawActivity {
         properties,
         title: None,
-        start_time: start_time.map(|ts| OffsetDateTime::from_unix_timestamp(ts).unwrap()),
+        start_time,
         tracks: MultiLineString::from(line),
     }))
 }
@@ -429,7 +497,9 @@ fn parse_tcx<R: Read>(reader: &mut BufReader<R>) -> Result<Option<RawActivity>> 
         .first()
         .and_then(|lap| lap.tracks.first())
         .and_then(|track| track.trackpoints.first())
-        .map(|pt| OffsetDateTime::from_unix_timestamp(pt.time.timestamp()).unwrap());
+        .map(|pt| OffsetDateTime::from_unix_timestamp(pt.time.timestamp()))
+        .transpose()
+        .context("TCX start time out of range")?;
 
     let mut track_points = vec![];
     let mut lines = vec![];
@@ -878,6 +948,56 @@ mod tests {
         }
     }
 
+    /// A minimal FIT file: two `record` messages with a 64 bit timestamp.
+    fn fit_with_timestamp(timestamp: i64) -> Vec<u8> {
+        // Definition: local type 0, little endian, global message 20 (record),
+        // fields as (number, size, base type).
+        let mut body = vec![0x40, 0, 0, 20, 0, 3];
+        body.extend_from_slice(&[253, 8, 0x8e]); // timestamp, sint64
+        body.extend_from_slice(&[0, 4, 0x85]); // position_lat, sint32
+        body.extend_from_slice(&[1, 4, 0x85]); // position_long, sint32
+
+        for (lat, lng) in [(626_000_000i32, 159_000_000i32), (626_001_000, 159_001_000)] {
+            body.push(0);
+            body.extend_from_slice(&timestamp.to_le_bytes());
+            body.extend_from_slice(&lat.to_le_bytes());
+            body.extend_from_slice(&lng.to_le_bytes());
+        }
+
+        let mut file = vec![14, 0x20, 0, 0];
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(b".FIT");
+        file.extend_from_slice(&[0, 0]); // header CRC, not validated
+        file.extend(body);
+        file.extend_from_slice(&[0, 0]); // data CRC, not validated
+        file
+    }
+
+    fn read_fit(bytes: Vec<u8>) -> Result<Option<RawActivity>> {
+        read(
+            std::io::Cursor::new(bytes),
+            MediaType::Fit,
+            Compression::None,
+        )
+    }
+
+    #[test]
+    fn test_fit_out_of_range_timestamp_is_an_error() {
+        let activity = read_fit(fit_with_timestamp(1_000_000_000))
+            .unwrap()
+            .expect("valid file should parse");
+        assert_eq!(activity.start_time.unwrap().year(), 2021);
+        assert_eq!(activity.tracks.0[0].0.len(), 2);
+
+        // Past year 9999, which `time` can't represent.
+        assert!(read_fit(fit_with_timestamp(400_000_000_000)).is_err());
+        assert!(read_fit(fit_with_timestamp(-400_000_000_000)).is_err());
+
+        // Far enough out that fitparser itself panics.
+        assert!(read_fit(fit_with_timestamp(10_000_000_000_000_000)).is_err());
+        assert!(read_fit(fit_with_timestamp(i64::MIN)).is_err());
+    }
+
     #[test]
     fn test_track_key_format() {
         // The first (usually only) activity in a file keeps the file's key.
@@ -1046,6 +1166,41 @@ mod tests {
         assert_eq!(short, 0, "{short} of {rows} rows have < 2 points");
     }
 
+    fn tcx_with_time(time: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+<Activities><Activity Sport="Biking"><Id>2020-01-01T00:00:00Z</Id>
+<Lap StartTime="2020-01-01T00:00:00Z"><TotalTimeSeconds>1</TotalTimeSeconds>
+<DistanceMeters>1</DistanceMeters><Calories>1</Calories><Intensity>Active</Intensity>
+<TriggerMethod>Manual</TriggerMethod><Track>
+<Trackpoint><Time>{time}</Time><Position><LatitudeDegrees>52.52</LatitudeDegrees>
+<LongitudeDegrees>13.40</LongitudeDegrees></Position></Trackpoint>
+<Trackpoint><Time>{time}</Time><Position><LatitudeDegrees>52.53</LatitudeDegrees>
+<LongitudeDegrees>13.41</LongitudeDegrees></Position></Trackpoint>
+</Track></Lap></Activity></Activities></TrainingCenterDatabase>"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn test_tcx_out_of_range_timestamp_is_an_error() {
+        let read_tcx = |time| {
+            read(
+                std::io::Cursor::new(tcx_with_time(time)),
+                MediaType::Tcx,
+                Compression::None,
+            )
+        };
+
+        let activity = read_tcx("2020-01-01T00:00:00Z").unwrap().unwrap();
+        assert_eq!(activity.start_time.unwrap().year(), 2020);
+
+        // In UTC these land in year 10000 and later.
+        assert!(read_tcx("9999-12-31T23:59:59-23:00").is_err());
+        assert!(read_tcx("+20000-01-01T00:00:00Z").is_err());
+    }
+
     #[test]
     fn test_reupsert_replaces_tiles_in_place() {
         let db = Database::memory().unwrap();
@@ -1077,5 +1232,35 @@ mod tests {
 
         assert_eq!(first, second, "re-upsert should reuse the activity id");
         assert_eq!(tiles, count_tiles(&conn), "stale tiles should be replaced");
+    }
+
+    #[test]
+    fn test_read_bounds_decompressed_size() {
+        use std::io::Write;
+
+        // 1MB of whitespace (valid ahead of an XML root) in a few KB of gzip.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![b' '; 1024 * 1024]).unwrap();
+        let bomb = gz.finish().unwrap();
+        assert!(bomb.len() < 32 * 1024, "{}", bomb.len());
+
+        let read_bomb = |kind| {
+            let rdr = std::io::Cursor::new(bomb.clone());
+            read_limited(rdr, kind, Compression::Gzip, 64 * 1024)
+        };
+
+        let err = read_bomb(MediaType::Fit).err().expect("should be rejected");
+        assert!(format!("{err:?}").contains("too large"), "{err:?}");
+
+        // The XML parsers wrap the read error in their own, so only check that
+        // they stop.
+        assert!(read_bomb(MediaType::Tcx).is_err());
+        assert!(read_bomb(MediaType::Gpx).is_err());
+
+        // Files under the limit are unaffected.
+        let file = File::open("tests/fixtures/activities/sample.fit").unwrap();
+        let limit = file.metadata().unwrap().len();
+        let activity = read_limited(file, MediaType::Fit, Compression::None, limit);
+        assert!(activity.unwrap().is_some());
     }
 }

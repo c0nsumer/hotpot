@@ -266,7 +266,7 @@ fn encode_indexed_png(
     height: u32,
     gradient: &LinearGradient,
 ) -> Vec<u8> {
-    debug_assert_eq!(pixels.len(), (width * height) as usize);
+    debug_assert_eq!(pixels.len(), width as usize * height as usize);
 
     let (palette, trns) = gradient.as_png_palette();
 
@@ -290,7 +290,8 @@ fn encode_indexed_png(
 /// Encode an image of the given size with no activity data, i.e. every pixel at
 /// palette index 0.
 pub fn encode_empty_png(width: u32, height: u32, gradient: &LinearGradient) -> Vec<u8> {
-    encode_indexed_png(&vec![0; (width * height) as usize], width, height, gradient)
+    let pixels = vec![0; width as usize * height as usize];
+    encode_indexed_png(&pixels, width, height, gradient)
 }
 
 /// Linearly interpolate between two colors
@@ -449,6 +450,10 @@ pub fn render_view(
     db: &Database,
     config: &Config,
 ) -> Result<Vec<u8>> {
+    if out_width == 0 || out_height == 0 {
+        anyhow::bail!("render width and height must be at least 1");
+    }
+
     let tile_size = config.tile_extent;
     let max_zoom = *config
         .zoom_levels
@@ -501,7 +506,7 @@ pub fn render_view(
         "rendering subtiles"
     );
 
-    let mut out_pixels = vec![0u8; (out_width * out_height) as usize];
+    let mut out_pixels = vec![0u8; out_width as usize * out_height as usize];
     for (tile, raster) in rasterize_tiles(&bounds, tile_size, filter, db, config)? {
         let offset_x = (tile.x * tile_size) as i64 - margin_left;
         let offset_y = (tile.y * tile_size) as i64 - margin_top;
@@ -588,6 +593,14 @@ pub fn rasterize_tile(
     db: &Database,
     config: &Config,
 ) -> Result<Option<TileRaster>> {
+    // TODO: support upscaling
+    if !width.is_power_of_two() || width > config.tile_extent {
+        anyhow::bail!(
+            "tile width must be a power of two no larger than {}, got {width}",
+            config.tile_extent
+        );
+    }
+
     let masks = &config.activity_mask;
     let zoom_level = config
         .source_level(tile.z)
@@ -693,6 +706,31 @@ mod tests {
     }
 
     #[test]
+    fn test_render_view_rejects_empty_image() {
+        let db = Database::memory().unwrap();
+        let config = db.load_config().unwrap();
+        let filter = ActivityFilter::default();
+        let render = |width, height| {
+            let viewport: WebMercatorViewport = "-10,40,10,50".parse().unwrap();
+            render_view(
+                viewport,
+                &ORANGE.gradient,
+                width,
+                height,
+                &filter,
+                &db,
+                &config,
+            )
+        };
+
+        assert!(render(16, 16).is_ok());
+        assert!(render(1, 1).is_ok());
+        assert!(render(0, 16).is_err());
+        assert!(render(16, 0).is_err());
+        assert!(render(0, 0).is_err());
+    }
+
+    #[test]
     fn test_indexed_png_palette_round_trips_indices_and_colors() {
         let gradient = "1:001122;10:789;100:334455;200:ffffff33"
             .parse::<LinearGradient>()
@@ -780,6 +818,25 @@ mod tests {
         let mut out = vec![10, 0, 0, 20];
         draw_tile(&mut out, &raster, (2, 2), (4, 4), (0, 0));
         assert_eq!(out, [10, 8, 14, 20]);
+    }
+
+    #[test]
+    fn test_rasterize_tile_rejects_unsupported_widths() {
+        let db = Database::memory().unwrap();
+        let config = db.load_config().unwrap();
+        let filter = ActivityFilter::default();
+        let tile = Tile::new(0, 0, 0);
+
+        for width in [256, 1024, config.tile_extent] {
+            assert!(rasterize_tile(tile, width, &filter, &db, &config).is_ok());
+        }
+
+        for width in [0, 3, 1000, config.tile_extent * 2] {
+            assert!(
+                rasterize_tile(tile, width, &filter, &db, &config).is_err(),
+                "width {width}"
+            );
+        }
     }
 
     #[test]
