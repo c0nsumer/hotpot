@@ -72,6 +72,11 @@ body {
     width: 100vw;
 }
 
+/* MapLibre sets its own font on the map container */
+.maplibregl-map {
+    font-family: var(--font-ui);
+}
+
 #map {
     width: 100vw;
     height: 100vh;
