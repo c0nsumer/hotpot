@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -279,7 +280,10 @@ fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
             FitObject::Header(_) | FitObject::DefinitionMessage(_) => continue,
         };
 
-        let data = fit_stream.decode_message(msg)?;
+        // fitparser panics (in chrono) on a timestamp field holding a value far
+        // outside the representable date range, so contain that here.
+        let data = catch_unwind(AssertUnwindSafe(|| fit_stream.decode_message(msg)))
+            .map_err(|_| anyhow!("FIT decoder panicked on malformed message"))??;
         match data.kind() {
             // There's one FileId block per file and one or more sessions.
             // Currently not really supporting the concept of multi-session
@@ -360,11 +364,16 @@ fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
     let stats = TrackStats::from_points(&track_points);
     stats.merge_into(&mut properties);
 
+    let start_time = start_time
+        .map(OffsetDateTime::from_unix_timestamp)
+        .transpose()
+        .context("FIT start time out of range")?;
+
     let line: Vec<_> = track_points.iter().map(|pt| pt.point).collect();
     Ok(Some(RawActivity {
         properties,
         title: None,
-        start_time: start_time.map(|ts| OffsetDateTime::from_unix_timestamp(ts).unwrap()),
+        start_time,
         tracks: MultiLineString::from(line),
     }))
 }
@@ -852,6 +861,56 @@ mod tests {
                 .collect();
             assert_eq!(lines, [2, 2], "z{z}");
         }
+    }
+
+    /// A minimal FIT file: two `record` messages with a 64 bit timestamp.
+    fn fit_with_timestamp(timestamp: i64) -> Vec<u8> {
+        // Definition: local type 0, little endian, global message 20 (record),
+        // fields as (number, size, base type).
+        let mut body = vec![0x40, 0, 0, 20, 0, 3];
+        body.extend_from_slice(&[253, 8, 0x8e]); // timestamp, sint64
+        body.extend_from_slice(&[0, 4, 0x85]); // position_lat, sint32
+        body.extend_from_slice(&[1, 4, 0x85]); // position_long, sint32
+
+        for (lat, lng) in [(626_000_000i32, 159_000_000i32), (626_001_000, 159_001_000)] {
+            body.push(0);
+            body.extend_from_slice(&timestamp.to_le_bytes());
+            body.extend_from_slice(&lat.to_le_bytes());
+            body.extend_from_slice(&lng.to_le_bytes());
+        }
+
+        let mut file = vec![14, 0x20, 0, 0];
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(b".FIT");
+        file.extend_from_slice(&[0, 0]); // header CRC, not validated
+        file.extend(body);
+        file.extend_from_slice(&[0, 0]); // data CRC, not validated
+        file
+    }
+
+    fn read_fit(bytes: Vec<u8>) -> Result<Option<RawActivity>> {
+        read(
+            std::io::Cursor::new(bytes),
+            MediaType::Fit,
+            Compression::None,
+        )
+    }
+
+    #[test]
+    fn test_fit_out_of_range_timestamp_is_an_error() {
+        let activity = read_fit(fit_with_timestamp(1_000_000_000))
+            .unwrap()
+            .expect("valid file should parse");
+        assert_eq!(activity.start_time.unwrap().year(), 2021);
+        assert_eq!(activity.tracks.0[0].0.len(), 2);
+
+        // Past year 9999, which `time` can't represent.
+        assert!(read_fit(fit_with_timestamp(400_000_000_000)).is_err());
+        assert!(read_fit(fit_with_timestamp(-400_000_000_000)).is_err());
+
+        // Far enough out that fitparser itself panics.
+        assert!(read_fit(fit_with_timestamp(10_000_000_000_000_000)).is_err());
+        assert!(read_fit(fit_with_timestamp(i64::MIN)).is_err());
     }
 
     #[test]
