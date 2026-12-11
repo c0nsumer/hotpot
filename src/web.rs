@@ -482,7 +482,10 @@ async fn render_tile(
         Err(status) => return status.into_response(),
     };
 
-    let tile = Tile::new(x, y_param.y, z);
+    let Some(tile) = Tile::checked(x, y_param.y, z) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
     let gradient = match style.gradient() {
         Ok(value) => value,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
@@ -766,5 +769,50 @@ mod tests {
 
         let etag2 = response.headers().get(header::ETAG).unwrap().clone();
         assert_ne!(etag, etag2);
+    }
+
+    #[tokio::test]
+    async fn test_out_of_range_tile_is_not_found() {
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: false,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(Database::memory().expect("db create"))
+        .unwrap();
+
+        // `(uri, expected status)`. Stored zoom levels stop at 16.
+        let cases = [
+            ("/tile/2/3/3", StatusCode::NO_CONTENT),
+            ("/tile/2/4/0", StatusCode::NOT_FOUND),
+            ("/tile/2/0/4", StatusCode::NOT_FOUND),
+            ("/tile/0/1/0", StatusCode::NOT_FOUND),
+            ("/tile/16/4294967295/4294967295", StatusCode::NOT_FOUND),
+            ("/tile/17/0/0", StatusCode::NOT_FOUND),
+            ("/tile/255/0/0", StatusCode::NOT_FOUND),
+            ("/tile/2/0/0@2x", StatusCode::NO_CONTENT),
+            ("/tile/2/0/4@2x", StatusCode::NOT_FOUND),
+            ("/tile/2/0/0@3x", StatusCode::BAD_REQUEST),
+            ("/tile/2/0/-1", StatusCode::BAD_REQUEST),
+            ("/tile/256/0/0", StatusCode::BAD_REQUEST),
+        ];
+
+        for (uri, expected) in cases {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{uri}");
+        }
     }
 }

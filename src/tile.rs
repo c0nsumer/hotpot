@@ -359,6 +359,13 @@ impl Tile {
         Self { x, y, z }
     }
 
+    /// Build a tile from untrusted input, returning `None` unless it's within
+    /// the `2^z` by `2^z` grid.
+    pub fn checked(x: u32, y: u32, z: u8) -> Option<Self> {
+        let num_tiles = 1u32.checked_shl(z.into())?;
+        (x < num_tiles && y < num_tiles).then_some(Self { x, y, z })
+    }
+
     pub fn xy_bounds(&self) -> BBox {
         let num_tiles = (1u64 << self.z) as f64;
         let tile_size = EARTH_CIRCUMFERENCE / num_tiles;
@@ -416,7 +423,7 @@ impl FromStr for Tile {
         let x = parts[1].parse::<u32>().map_err(|_| "invalid x")?;
         let y = parts[2].parse::<u32>().map_err(|_| "invalid y")?;
 
-        Ok(Tile::new(x, y, z))
+        Tile::checked(x, y, z).ok_or("tile out of range for zoom level")
     }
 }
 
@@ -503,6 +510,27 @@ mod tests {
         let tile = xy.tile(9);
 
         assert_eq!(tile, Tile::new(285, 193, 9));
+    }
+
+    #[test]
+    fn test_out_of_range_tiles_are_rejected() {
+        assert_eq!(Tile::checked(0, 0, 0), Some(Tile::new(0, 0, 0)));
+        assert_eq!(
+            Tile::checked(1023, 1023, 10),
+            Some(Tile::new(1023, 1023, 10))
+        );
+        assert!(Tile::checked(u32::MAX, u32::MAX, 31).is_none());
+
+        assert!(Tile::checked(1, 0, 0).is_none());
+        assert!(Tile::checked(0, 1024, 10).is_none());
+        assert!(Tile::checked(u32::MAX, 0, 10).is_none());
+        // `1 << z` overflows from here on
+        assert!(Tile::checked(0, 0, 32).is_none());
+        assert!(Tile::checked(0, 0, 255).is_none());
+
+        assert!("10/1023/1023".parse::<Tile>().is_ok());
+        assert!("10/1024/0".parse::<Tile>().is_err());
+        assert!("40/0/0".parse::<Tile>().is_err());
     }
 
     #[test]
