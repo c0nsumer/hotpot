@@ -381,6 +381,20 @@ pub struct PropertyStats {
     pub types: Vec<String>,
 }
 
+/// One distinct value of a property, and how many activities have it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PropertyValue {
+    pub value: serde_json::Value,
+    pub count: usize,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PropertyValues {
+    pub values: Vec<PropertyValue>,
+    /// Set when the property has more distinct values than were returned.
+    pub truncated: bool,
+}
+
 #[derive(Default)]
 pub struct ActivityFilter {
     before: Option<OffsetDateTime>,
@@ -530,6 +544,55 @@ impl Database {
         }
 
         Ok(properties)
+    }
+
+    /// The distinct values of one property among the activities matching
+    /// `filter`, most common first, and at most `limit` of them.
+    pub fn property_values(
+        &self,
+        key: &str,
+        filter: &ActivityFilter,
+        limit: usize,
+    ) -> Result<PropertyValues> {
+        // Ask for one more row than wanted, to know if any were left out.
+        let fetch_limit = limit as i64 + 1;
+        let mut params: Vec<&dyn ToSql> = vec![&key];
+        let clauses = filter.to_query(&mut params);
+        params.push(&fetch_limit);
+
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT p.atom, p.type, COUNT(*)
+            FROM activities a, json_each(a.properties) p
+            WHERE p.key = ?
+              -- the same types `count_properties` leaves out
+              AND p.type NOT IN ('null', 'object', 'array')
+              AND {clauses}
+            GROUP BY 1, 2
+            ORDER BY 3 DESC, 1
+            LIMIT ?;"
+        ))?;
+
+        let mut values = Vec::new();
+        let mut rows = stmt.query(&params[..])?;
+        while let Some(row) = rows.next()? {
+            let value = match row.get::<_, String>(1)?.as_str() {
+                "true" => serde_json::Value::Bool(true),
+                "false" => serde_json::Value::Bool(false),
+                "integer" => row.get::<_, i64>(0)?.into(),
+                "real" => row.get::<_, f64>(0)?.into(),
+                _ => row.get::<_, String>(0)?.into(),
+            };
+            values.push(PropertyValue {
+                value,
+                count: row.get(2)?,
+            });
+        }
+
+        let truncated = values.len() > limit;
+        values.truncate(limit);
+
+        Ok(PropertyValues { values, truncated })
     }
 }
 
@@ -836,5 +899,168 @@ mod tests {
     fn test_new_database_is_fully_migrated() {
         let db = Database::memory().unwrap();
         assert_eq!(version(&db.connection().unwrap()), MIGRATIONS.len());
+    }
+
+    fn value_counts(values: &PropertyValues) -> Vec<(Value, usize)> {
+        values
+            .values
+            .iter()
+            .map(|v| (v.value.clone(), v.count))
+            .collect()
+    }
+
+    #[test]
+    fn test_property_values_most_common_first() {
+        let db = Database::memory().unwrap();
+        let conn = db.connection().unwrap();
+        for (i, kind) in [
+            "walking", "cycling", "cycling", "hiking", "cycling", "hiking",
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert(&conn, &format!("a{i}"), &json!({"activity_type": kind}));
+        }
+        // Activities without the property, or without a usable value for it.
+        insert(&conn, "none", &json!({"other": "cycling"}));
+        insert(&conn, "null", &json!({"activity_type": null}));
+        insert(&conn, "list", &json!({"activity_type": ["cycling"]}));
+        conn.execute("INSERT INTO activities (file) VALUES ('bare')", [])
+            .unwrap();
+
+        let values = db
+            .property_values("activity_type", &ActivityFilter::default(), 100)
+            .unwrap();
+
+        assert_eq!(
+            value_counts(&values),
+            [
+                (json!("cycling"), 3),
+                (json!("hiking"), 2),
+                (json!("walking"), 1)
+            ]
+        );
+        assert!(!values.truncated);
+
+        let missing = db
+            .property_values("missing", &ActivityFilter::default(), 100)
+            .unwrap();
+        assert!(missing.values.is_empty());
+        assert!(!missing.truncated);
+    }
+
+    #[test]
+    fn test_property_values_keeps_value_types() {
+        let db = Database::memory().unwrap();
+        let conn = db.connection().unwrap();
+        insert(&conn, "a", &json!({"k": true}));
+        insert(&conn, "b", &json!({"k": 1}));
+        insert(&conn, "c", &json!({"k": 1.5}));
+        insert(&conn, "d", &json!({"k": "1"}));
+        insert(&conn, "e", &json!({"k": false}));
+        insert(&conn, "f", &json!({"k": "1"}));
+
+        let values = db
+            .property_values("k", &ActivityFilter::default(), 100)
+            .unwrap();
+
+        let mut found = value_counts(&values);
+        assert_eq!(found.remove(0), (json!("1"), 2));
+        for expected in [json!(true), json!(false), json!(1), json!(1.5)] {
+            assert!(found.contains(&(expected.clone(), 1)), "{expected}");
+        }
+        assert_eq!(found.len(), 4);
+    }
+
+    #[test]
+    fn test_property_values_limit() {
+        let db = Database::memory().unwrap();
+        let conn = db.connection().unwrap();
+        for i in 0..5 {
+            for n in 0..=i {
+                insert(&conn, &format!("{i}-{n}"), &json!({"k": format!("v{i}")}));
+            }
+        }
+
+        let all = ActivityFilter::default();
+
+        let values = db.property_values("k", &all, 3).unwrap();
+        assert_eq!(
+            value_counts(&values),
+            [(json!("v4"), 5), (json!("v3"), 4), (json!("v2"), 3)]
+        );
+        assert!(values.truncated);
+
+        let values = db.property_values("k", &all, 5).unwrap();
+        assert_eq!(values.values.len(), 5);
+        assert!(!values.truncated);
+    }
+
+    #[test]
+    fn test_property_values_honors_filter() {
+        let db = Database::memory().unwrap();
+        let conn = db.connection().unwrap();
+        let rows = [
+            ("2020-06-01T00:00:00Z", "cycling", 10),
+            ("2021-06-01T00:00:00Z", "cycling", 50),
+            ("2021-07-01T00:00:00Z", "walking", 5),
+            ("2022-06-01T00:00:00Z", "walking", 60),
+        ];
+        for (i, (start, kind, distance)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO activities (file, start_time, properties) VALUES (?, ?, jsonb(?))",
+                params![
+                    format!("a{i}"),
+                    start,
+                    json!({"activity_type": kind, "total_distance": distance}).to_string()
+                ],
+            )
+            .unwrap();
+        }
+
+        let date = |s: &str| Date::parse(s, &YYYY_MM_DD).unwrap();
+
+        let filter = ActivityFilter::new(Some(date("2022-01-01")), Some(date("2021-01-01")), None);
+        let values = db.property_values("activity_type", &filter, 100).unwrap();
+        assert_eq!(
+            value_counts(&values),
+            [(json!("cycling"), 1), (json!("walking"), 1)]
+        );
+
+        let filter = ActivityFilter::new(None, None, "total_distance > 20".parse().ok());
+        let values = db.property_values("activity_type", &filter, 100).unwrap();
+        assert_eq!(
+            value_counts(&values),
+            [(json!("cycling"), 1), (json!("walking"), 1)]
+        );
+
+        let filter = ActivityFilter::new(
+            None,
+            Some(date("2021-01-01")),
+            "activity_type = walking".parse().ok(),
+        );
+        let values = db.property_values("activity_type", &filter, 100).unwrap();
+        assert_eq!(value_counts(&values), [(json!("walking"), 2)]);
+    }
+
+    #[test]
+    fn test_property_values_key_is_not_sql() {
+        let db = Database::memory().unwrap();
+        let conn = db.connection().unwrap();
+        let odd_key = "it's \"odd\"; DROP TABLE activities; --";
+        insert(&conn, "a", &json!({odd_key: "x", "k": "y"}));
+
+        let all = ActivityFilter::default();
+
+        let values = db.property_values(odd_key, &all, 100).unwrap();
+        assert_eq!(value_counts(&values), [(json!("x"), 1)]);
+
+        // Not a path either: `$` and `.` are only characters in a key.
+        for key in ["$", "$.k", "k' OR '1'='1", "%"] {
+            let values = db.property_values(key, &all, 100).unwrap();
+            assert!(values.values.is_empty(), "{key}");
+        }
+
+        assert_eq!(db.activity_count(&all).unwrap(), 1);
     }
 }
