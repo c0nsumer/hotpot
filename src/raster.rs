@@ -261,7 +261,7 @@ fn encode_indexed_png(
     height: u32,
     gradient: &LinearGradient,
 ) -> Vec<u8> {
-    debug_assert_eq!(pixels.len(), (width * height) as usize);
+    debug_assert_eq!(pixels.len(), width as usize * height as usize);
 
     let (palette, trns) = gradient.as_png_palette();
 
@@ -285,7 +285,8 @@ fn encode_indexed_png(
 /// Encode an image of the given size with no activity data, i.e. every pixel at
 /// palette index 0.
 pub fn encode_empty_png(width: u32, height: u32, gradient: &LinearGradient) -> Vec<u8> {
-    encode_indexed_png(&vec![0; (width * height) as usize], width, height, gradient)
+    let pixels = vec![0; width as usize * height as usize];
+    encode_indexed_png(&pixels, width, height, gradient)
 }
 
 /// Linearly interpolate between two colors
@@ -444,6 +445,10 @@ pub fn render_view(
     db: &Database,
     config: &Config,
 ) -> Result<Vec<u8>> {
+    if out_width == 0 || out_height == 0 {
+        anyhow::bail!("render width and height must be at least 1");
+    }
+
     let tile_size = config.tile_extent;
     let max_zoom = *config
         .zoom_levels
@@ -496,7 +501,7 @@ pub fn render_view(
         "rendering subtiles"
     );
 
-    let mut out_pixels = vec![0u8; (out_width * out_height) as usize];
+    let mut out_pixels = vec![0u8; out_width as usize * out_height as usize];
     for (tile, raster) in rasterize_tiles(&bounds, tile_size, filter, db, config)? {
         let offset_x = (tile.x * tile_size) as i64 - margin_left;
         let offset_y = (tile.y * tile_size) as i64 - margin_top;
@@ -693,6 +698,31 @@ mod tests {
         assert_eq!(palette_color(&gradient, 10), [0x00, 0xff, 0x00, 0xff]);
         assert_eq!(palette_color(&gradient, 50), [0x00, 0xff, 0x00, 0xff]);
         assert_eq!(palette_color(&gradient, 255), [0x00, 0xff, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn test_render_view_rejects_empty_image() {
+        let db = Database::memory().unwrap();
+        let config = db.load_config().unwrap();
+        let filter = ActivityFilter::default();
+        let render = |width, height| {
+            let viewport: WebMercatorViewport = "-10,40,10,50".parse().unwrap();
+            render_view(
+                viewport,
+                &ORANGE.gradient,
+                width,
+                height,
+                &filter,
+                &db,
+                &config,
+            )
+        };
+
+        assert!(render(16, 16).is_ok());
+        assert!(render(1, 1).is_ok());
+        assert!(render(0, 16).is_err());
+        assert!(render(16, 0).is_err());
+        assert!(render(0, 0).is_err());
     }
 
     #[test]
