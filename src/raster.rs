@@ -583,6 +583,14 @@ pub fn rasterize_tile(
     db: &Database,
     config: &Config,
 ) -> Result<Option<TileRaster>> {
+    // TODO: support upscaling
+    if !width.is_power_of_two() || width > config.tile_extent {
+        anyhow::bail!(
+            "tile width must be a power of two no larger than {}, got {width}",
+            config.tile_extent
+        );
+    }
+
     let masks = &config.activity_mask;
     let zoom_level = config
         .source_level(tile.z)
@@ -775,6 +783,25 @@ mod tests {
         let mut out = vec![10, 0, 0, 20];
         draw_tile(&mut out, &raster, (2, 2), (4, 4), (0, 0));
         assert_eq!(out, [10, 8, 14, 20]);
+    }
+
+    #[test]
+    fn test_rasterize_tile_rejects_unsupported_widths() {
+        let db = Database::memory().unwrap();
+        let config = db.load_config().unwrap();
+        let filter = ActivityFilter::default();
+        let tile = Tile::new(0, 0, 0);
+
+        for width in [256, 1024, config.tile_extent] {
+            assert!(rasterize_tile(tile, width, &filter, &db, &config).is_ok());
+        }
+
+        for width in [0, 3, 1000, config.tile_extent * 2] {
+            assert!(
+                rasterize_tile(tile, width, &filter, &db, &config).is_err(),
+                "width {width}"
+            );
+        }
     }
 
     #[test]
