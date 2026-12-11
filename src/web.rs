@@ -350,11 +350,13 @@ async fn get_activity_count(
     Query(filter): Query<FilterParams>,
     Query(_style): Query<StyleParams>,
 ) -> impl IntoResponse {
-    let num_activities = db
-        .activity_count(&filter.into())
-        .expect("failed to count activities");
-
-    (StatusCode::OK, num_activities.to_string()).into_response()
+    match db.activity_count(&filter.into()) {
+        Ok(num_activities) => (StatusCode::OK, num_activities.to_string()).into_response(),
+        Err(err) => {
+            tracing::error!("failed to count activities: {:?}", err);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 async fn get_activities_inspect(
@@ -729,6 +731,41 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_activity_count_database_error_is_500() {
+        let db = Database::memory().expect("db create");
+        let conn = db.connection().expect("db connection");
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: false,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(db)
+        .unwrap();
+
+        let count = || async {
+            let request = axum::http::Request::builder()
+                .uri("/api/activity-count")
+                .body(Body::empty())
+                .unwrap();
+            router.clone().oneshot(request).await.unwrap().status()
+        };
+
+        assert_eq!(count().await, StatusCode::OK);
+
+        // Make every query fail.
+        conn.execute("DROP TABLE activities", []).unwrap();
+        assert_eq!(count().await, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[tokio::test]
     async fn test_malformed_upload_is_rejected() {
