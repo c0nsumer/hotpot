@@ -474,6 +474,9 @@ async fn receive_webhook(
             start_time: Some(activity.start_date),
             tracks: MultiLineString::from(polyline),
             properties,
+            // A polyline has no times, and far fewer points than the
+            // recording it came from.
+            point_times: None,
         },
         &db_config,
     );

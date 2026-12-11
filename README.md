@@ -264,6 +264,25 @@ This only catches copies with the same points. The same ride exported by two
 programs (eg: the original FIT file and a GPX made from it) usually differs
 slightly at every point, and is stored twice.
 
+To catch those as well, import with `--near-duplicates`:
+
+```bash
+hotpot import --near-duplicates path/to/activities/
+```
+
+With this, an activity is also skipped if it matches a stored one on all of
+these: the first and last points were recorded within 2 seconds of the other's,
+the first points are within 5 m and the last within 25 m, the track lengths are
+within 0.5% (or 25 m), and the points a quarter, half, and three quarters of
+the way along are within 100 m. The activity which was imported first is the
+one kept. Activities without timestamps are never matched this way.
+
+It's off by default, because a wrong match drops a real activity, and two
+devices recording the same ride from start to finish do match. Like `--trim`,
+the setting is stored and applies to later imports, uploads, and fetches. Turn
+it off again with `--near-duplicates=false`. It never removes activities which
+are already stored.
+
 Activities imported by a version of Hotpot without this have no hash, and can't
 be given one, since the original points aren't kept. To deduplicate an existing
 database, import everything again with `hotpot import --reset path/to/activities/`.

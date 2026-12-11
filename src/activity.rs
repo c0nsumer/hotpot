@@ -21,10 +21,10 @@ use walkdir::WalkDir;
 use crate::activity_type;
 use crate::db;
 use crate::db::{Config, Database, encode_line};
-use crate::dedup::{self, MatchKind};
+use crate::dedup::{self, MatchKind, Signature};
 use crate::file::gpx::GpxTracks;
 use crate::tile::{BBox, LngLat, Tile, WebMercator};
-use crate::track_stats::{TrackPoint, TrackStats};
+use crate::track_stats::{TrackPoint, TrackStats, time_range};
 
 struct TileClipper {
     zoom: u8,
@@ -114,6 +114,10 @@ pub struct RawActivity {
     pub start_time: Option<OffsetDateTime>,
     pub tracks: MultiLineString,
     pub properties: HashMap<String, serde_json::Value>,
+    /// When the first and last points were recorded (Unix seconds), for
+    /// sources which say. Unlike `start_time`, which can come from a file's
+    /// header or an API, this is always from the points themselves.
+    pub point_times: Option<(i64, i64)>,
 }
 
 /// How far apart two points can be (meters) before we consider them to be a
@@ -429,6 +433,7 @@ fn parse_fit<R: Read>(reader: &mut R, keep_virtual: bool) -> Result<Option<RawAc
         title: None,
         start_time: start_time.map(|ts| OffsetDateTime::from_unix_timestamp(ts).unwrap()),
         tracks: MultiLineString::from(line),
+        point_times: time_range(&track_points),
     }))
 }
 
@@ -503,6 +508,7 @@ fn parse_tcx<R: Read>(reader: &mut BufReader<R>) -> Result<Option<RawActivity>> 
         tracks: MultiLineString::new(lines),
         title: None,
         properties,
+        point_times: time_range(&track_points),
     }))
 }
 
@@ -533,8 +539,9 @@ pub fn upsert(
     activity: RawActivity,
     config: &db::Config,
 ) -> Result<i64> {
+    let identity = Identity::of(&activity);
     let tx = conn.transaction()?;
-    let activity_id = upsert_tx(&tx, name, activity, config)?;
+    let activity_id = upsert_tx(&tx, name, activity, identity, config)?;
     tx.commit()?;
 
     Ok(activity_id)
@@ -583,12 +590,13 @@ fn upsert_unique_with(
     config: &db::Config,
     prefer_new: impl Fn(&str) -> bool,
 ) -> Result<Upserted> {
+    let identity = Identity::of(&activity);
     let tx = conn.transaction()?;
 
-    let existing = find_duplicate(&tx, name, &activity)?;
+    let existing = find_duplicate(&tx, name, &identity, config)?;
 
     let result = match existing {
-        None => Upserted::Stored(upsert_tx(&tx, name, activity, config)?),
+        None => Upserted::Stored(upsert_tx(&tx, name, activity, identity, config)?),
 
         Some((displaced, kind)) if prefer_new(&displaced) => {
             // Whatever was a duplicate of the old key is one of the new.
@@ -597,7 +605,7 @@ fn upsert_unique_with(
                 params![name, displaced],
             )?;
             delete_tx(&tx, &displaced)?;
-            let id = upsert_tx(&tx, name, activity, config)?;
+            let id = upsert_tx(&tx, name, activity, identity, config)?;
             record_duplicate(&tx, &displaced, name, kind)?;
             Upserted::Displaced {
                 id,
@@ -619,27 +627,71 @@ fn upsert_unique_with(
     Ok(result)
 }
 
+/// What an activity is recognized by, other than its key.
+struct Identity {
+    content_hash: Option<String>,
+    signature: Option<Signature>,
+}
+
+impl Identity {
+    fn of(activity: &RawActivity) -> Self {
+        Identity {
+            // From the points as parsed, so it's the same whatever the
+            // trim distance and zoom levels are.
+            content_hash: dedup::content_hash(&activity.tracks),
+            signature: Signature::of(&activity.tracks, activity.point_times),
+        }
+    }
+}
+
 /// The key of an activity already stored, other than under `name`, which is
-/// the same activity as this one.
+/// the same activity as this one: the same points, or, if
+/// `Config::near_duplicates` is set, the same recording going by its
+/// [`Signature`].
 fn find_duplicate(
     tx: &rusqlite::Transaction,
     name: &str,
-    activity: &RawActivity,
+    identity: &Identity,
+    config: &db::Config,
 ) -> Result<Option<(String, MatchKind)>> {
-    let Some(hash) = dedup::content_hash(&activity.tracks) else {
+    if let Some(hash) = &identity.content_hash {
+        let same_content: Option<String> = tx
+            .prepare_cached(
+                "SELECT file FROM activities \
+                 WHERE content_hash = ? AND file != ? \
+                 ORDER BY id LIMIT 1",
+            )?
+            .query_row(params![hash, name], |row| row.get(0))
+            .optional()?;
+
+        if let Some(key) = same_content {
+            return Ok(Some((key, MatchKind::Content)));
+        }
+    }
+
+    if !config.near_duplicates {
+        return Ok(None);
+    }
+    let Some(signature) = &identity.signature else {
         return Ok(None);
     };
 
-    let same_content: Option<String> = tx
-        .prepare_cached(
-            "SELECT file FROM activities \
-             WHERE content_hash = ? AND file != ? \
-             ORDER BY id LIMIT 1",
-        )?
-        .query_row(params![hash, name], |row| row.get(0))
-        .optional()?;
+    // Everything which started within a few seconds, oldest first.
+    let (from, to) = signature.search_range();
+    let mut stmt = tx.prepare_cached(
+        "SELECT file, track_signature FROM activities \
+         WHERE track_signature >= ? AND track_signature < ? AND file != ? \
+         ORDER BY id",
+    )?;
+    let mut rows = stmt.query(params![from, to, name])?;
+    while let Some(row) = rows.next()? {
+        let stored: Vec<u8> = row.get(1)?;
+        if Signature::decode(&stored).is_some_and(|other| signature.is_near(&other)) {
+            return Ok(Some((row.get(0)?, MatchKind::Near)));
+        }
+    }
 
-    Ok(same_content.map(|key| (key, MatchKind::Content)))
+    Ok(None)
 }
 
 /// Remove the activity under `key`, if there is one. Keys recorded as its
@@ -682,8 +734,14 @@ fn upsert_tx(
     tx: &rusqlite::Transaction,
     name: &str,
     mut activity: RawActivity,
+    identity: Identity,
     config: &db::Config,
 ) -> Result<i64> {
+    let Identity {
+        content_hash,
+        signature,
+    } = identity;
+
     // Every source spells activity types its own way. This is the one place
     // all of them pass through, so settle on the canonical spelling here.
     activity_type::apply(&mut activity.properties);
@@ -698,8 +756,6 @@ fn upsert_tx(
             *val = ((n * mult).round() / mult).into();
         }
     }
-
-    let content_hash = dedup::content_hash(&activity.tracks);
 
     // Keys which were skipped as duplicates of this one were copies of what
     // it held until now. If that's changing, they aren't copies anymore.
@@ -720,14 +776,16 @@ fn upsert_tx(
 
     let activity_id: i64 = tx.query_row(
         "\
-        INSERT INTO activities (file, title, start_time, properties, created_at, content_hash) \
-        VALUES (?, ?, ?, JSONB(?), ?, ?) \
+        INSERT INTO activities \
+            (file, title, start_time, properties, created_at, content_hash, track_signature) \
+        VALUES (?, ?, ?, JSONB(?), ?, ?, ?) \
         ON CONFLICT (file) DO UPDATE SET \
             title = excluded.title \
             , start_time = excluded.start_time \
             , properties = excluded.properties \
             , created_at = excluded.created_at \
             , content_hash = excluded.content_hash \
+            , track_signature = excluded.track_signature \
         RETURNING id",
         params![
             name,
@@ -736,9 +794,10 @@ fn upsert_tx(
             activity.start_time.map(|t| t.to_offset(UtcOffset::UTC)),
             serde_json::to_string(&activity.properties)?,
             OffsetDateTime::now_utc(),
-            // From the points as parsed, so it's the same whatever the
-            // trim distance and zoom levels are.
             content_hash,
+            // Stored whether or not near-duplicates are being skipped, so
+            // that turning it on later doesn't need a re-import.
+            signature.map(|s| s.encode()),
         ],
         |row| row.get(0),
     )?;
@@ -1166,6 +1225,7 @@ mod tests {
             start_time: None,
             properties: HashMap::new(),
             tracks: MultiLineString::from(LineString::from(coords)),
+            point_times: None,
         }
     }
 
@@ -2390,5 +2450,394 @@ mod tests {
         assert!(known.contains("intervals_icu:i1"));
         assert!(known.contains("garmin:555"), "mapped via external_id");
         assert!(known.contains("garmin:777"), "recorded as a duplicate");
+    }
+
+    // Near-duplicates
+
+    const T0: i64 = 1_700_000_000;
+
+    /// A loop of about 4 km, one point a second for ten minutes.
+    fn ride(seed: u32) -> Line {
+        (0..600)
+            .map(|i| {
+                let angle = f64::from(i) / 600.0 * std::f64::consts::TAU;
+                let lng = 13.4 + f64::from(seed) * 0.1 + 0.009 * angle.cos();
+                (lng, 52.5 + 0.0055 * angle.sin())
+            })
+            .collect()
+    }
+
+    /// The same route as a GPS would record it on another pass: each point
+    /// a meter or so off.
+    fn jitter(line: &Line, seed: u32) -> Line {
+        line.iter()
+            .enumerate()
+            .map(|(i, (x, y))| {
+                let n = (i as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(seed * 97)
+                    % 21;
+                (
+                    x + (f64::from(n) - 10.0) * 1e-6,
+                    y - (f64::from(n) - 10.0) * 1e-6,
+                )
+            })
+            .collect()
+    }
+
+    /// The points with the times they were recorded at, `None` for a point
+    /// which was dropped.
+    fn timed_track(points: &[Option<(f64, f64)>], first_time: i64) -> String {
+        let mut xml = String::from("<trk><trkseg>\n");
+        for (i, point) in points.iter().enumerate() {
+            let Some((lng, lat)) = point else { continue };
+            let time = OffsetDateTime::from_unix_timestamp(first_time + i as i64)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            xml.push_str(&format!(
+                "<trkpt lat=\"{lat:.8}\" lon=\"{lng:.8}\"><time>{time}</time></trkpt>\n"
+            ));
+        }
+        xml.push_str("</trkseg></trk>\n");
+        xml
+    }
+
+    fn timed_gpx(line: &Line, first_time: i64) -> String {
+        let points: Vec<_> = line.iter().copied().map(Some).collect();
+        format!("<gpx>{}</gpx>", timed_track(&points, first_time))
+    }
+
+    /// The track as another program would export it: every coordinate a
+    /// hair off, a point missing here and there, the times as they were.
+    fn exported_track(line: &Line, first_time: i64) -> String {
+        let points: Vec<_> = line
+            .iter()
+            .enumerate()
+            .map(|(i, (x, y))| {
+                (i == 0 || i % 37 != 0).then_some((x * (1.0 + 4.7e-10), y * (1.0 + 4.7e-10)))
+            })
+            .collect();
+        timed_track(&points, first_time)
+    }
+
+    fn exported_gpx(line: &Line, first_time: i64) -> String {
+        format!("<gpx>{}</gpx>", exported_track(line, first_time))
+    }
+
+    fn near_duplicates_db() -> (tempfile::TempDir, Database) {
+        let (dir, db) = file_db();
+        let mut config = db.load_config().unwrap();
+        config.near_duplicates = true;
+        db.save_config(&config).unwrap();
+        (dir, db)
+    }
+
+    fn duplicate_kinds(db: &Database) -> Vec<String> {
+        db.duplicate_info()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.kind)
+            .collect()
+    }
+
+    #[test]
+    fn test_near_duplicates_are_kept_unless_asked() {
+        let (dir, db) = file_db();
+        let root = dir.path().join("in");
+        write(&root, "ride.gpx", &timed_gpx(&ride(0), T0));
+        write(&root, "export.gpx", &exported_gpx(&ride(0), T0));
+
+        assert_eq!(import_summary(&db, &root), summary(2, 0, 0, 0));
+        assert!(stored_duplicates(&db).is_empty());
+
+        // Both have a signature all the same, for the day it's turned on.
+        let signatures: i64 = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(track_signature) FROM activities", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(signatures, 2);
+    }
+
+    #[test]
+    fn test_import_skips_near_duplicates() {
+        let (dir, db) = near_duplicates_db();
+        let root = dir.path().join("in");
+        let original = write(&root, "fit/ride.gpx", &timed_gpx(&ride(0), T0));
+        let other = write(&root, "fit/other.gpx", &timed_gpx(&ride(1), T0 + 5000));
+        assert_eq!(import_summary(&db, &root), summary(2, 0, 0, 0));
+        let first = stored_activities(&db);
+
+        // The export of one of them, among activities which only look like it.
+        let mut reversed = ride(0);
+        reversed.reverse();
+        reversed.rotate_right(1);
+
+        let export = write(&root, "gpx/export.gpx", &exported_gpx(&ride(0), T0));
+        let near_misses = [
+            // The same route the next day, and an hour later. (With the very
+            // same points they'd be copies, whatever the time.)
+            write(
+                &root,
+                "gpx/next-day.gpx",
+                &timed_gpx(&jitter(&ride(0), 1), T0 + 86_400),
+            ),
+            write(
+                &root,
+                "gpx/later.gpx",
+                &timed_gpx(&jitter(&ride(0), 2), T0 + 3600),
+            ),
+            // Started three seconds later.
+            write(
+                &root,
+                "gpx/late-start.gpx",
+                &timed_gpx(&jitter(&ride(0), 3), T0 + 3),
+            ),
+            // Trimmed at the start, and at the end.
+            write(
+                &root,
+                "gpx/trimmed-start.gpx",
+                &timed_gpx(&ride(0)[60..].to_vec(), T0 + 60),
+            ),
+            write(
+                &root,
+                "gpx/trimmed-end.gpx",
+                &timed_gpx(&ride(0)[..540].to_vec(), T0),
+            ),
+            // Another ride from the same place at the same moment.
+            write(&root, "gpx/reversed.gpx", &timed_gpx(&reversed, T0)),
+            // The same moment, somewhere else.
+            write(&root, "gpx/elsewhere.gpx", &timed_gpx(&ride(2), T0)),
+        ];
+
+        assert_eq!(import_summary(&db, &root), summary(7, 2, 1, 0));
+        assert_eq!(stored_duplicates(&db), [pair(&export, &original)]);
+        assert_eq!(duplicate_kinds(&db), ["near"]);
+
+        let files = stored_files(&db);
+        assert_eq!(files.len(), 9);
+        assert!(files.contains(&other));
+        for key in &near_misses {
+            assert!(files.contains(key), "{key}");
+        }
+        for row in &first {
+            assert!(stored_activities(&db).contains(row), "untouched");
+        }
+
+        let snap = snapshot(&db);
+        for _ in 0..3 {
+            assert_eq!(import_summary(&db, &root), summary(0, 10, 0, 0));
+            assert_eq!(snapshot(&db), snap);
+        }
+    }
+
+    #[test]
+    fn test_near_duplicates_in_one_run_are_deterministic() {
+        for round in 0..5 {
+            let (dir, db) = near_duplicates_db();
+            let root = dir.path().join("in");
+            let export = write(&root, "a-export.gpx", &exported_gpx(&ride(0), T0));
+            let original = write(&root, "b-original.gpx", &timed_gpx(&ride(0), T0));
+            let copy = write(&root, "c-copy.gpx", &timed_gpx(&ride(0), T0));
+
+            // The key which sorts first is kept, whichever arrived first.
+            assert_eq!(import_summary(&db, &root), summary(1, 0, 2, 0), "{round}");
+            assert_eq!(stored_files(&db), std::slice::from_ref(&export));
+            assert_eq!(
+                stored_duplicates(&db),
+                [pair(&original, &export), pair(&copy, &export)]
+            );
+        }
+    }
+
+    #[test]
+    fn test_near_duplicates_turned_on_later() {
+        let (dir, db) = file_db();
+        let root = dir.path().join("in");
+        let original = write(&root, "ride.gpx", &timed_gpx(&ride(0), T0));
+        let export = write(&root, "export.gpx", &exported_gpx(&ride(0), T0));
+        assert_eq!(import_summary(&db, &root), summary(2, 0, 0, 0));
+
+        let mut config = db.load_config().unwrap();
+        config.near_duplicates = true;
+        db.save_config(&config).unwrap();
+
+        // What's stored stays stored. Only new imports are checked, against
+        // the oldest match.
+        assert_eq!(import_summary(&db, &root), summary(0, 2, 0, 0));
+        assert_eq!(stored_files(&db).len(), 2);
+
+        let (first, _) = {
+            let conn = db.connection().unwrap();
+            conn.query_row(
+                "SELECT file, id FROM activities ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        assert!([&original, &export].contains(&&first));
+
+        let mut fewer = ride(0);
+        fewer.remove(250);
+        let again = write(&root, "export-again.gpx", &exported_gpx(&fewer, T0));
+        assert_eq!(import_summary(&db, &root), summary(0, 2, 1, 0));
+        assert_eq!(stored_duplicates(&db), [pair(&again, &first)]);
+
+        // And off again: the next one is kept.
+        config.near_duplicates = false;
+        db.save_config(&config).unwrap();
+        fewer.remove(200);
+        write(&root, "export-once-more.gpx", &exported_gpx(&fewer, T0));
+        assert_eq!(import_summary(&db, &root), summary(1, 3, 0, 0));
+    }
+
+    #[test]
+    fn test_no_near_duplicates_without_timestamps() {
+        let (dir, db) = near_duplicates_db();
+        let root = dir.path().join("in");
+
+        // Nothing says these two were recorded at the same time.
+        let untimed = |line: &Line| {
+            let mut xml = String::from("<gpx><trk><trkseg>");
+            for (lng, lat) in line {
+                xml.push_str(&format!("<trkpt lat=\"{lat}\" lon=\"{lng}\"></trkpt>"));
+            }
+            xml.push_str("</trkseg></trk></gpx>");
+            xml
+        };
+        let mut shifted = ride(0);
+        shifted[300].0 += 0.00001;
+
+        write(&root, "a.gpx", &untimed(&ride(0)));
+        write(&root, "b.gpx", &untimed(&shifted));
+        assert_eq!(import_summary(&db, &root), summary(2, 0, 0, 0));
+
+        // An exact copy is still an exact copy.
+        write(&root, "c.gpx", &untimed(&ride(0)));
+        assert_eq!(import_summary(&db, &root), summary(0, 2, 1, 0));
+        assert_eq!(duplicate_kinds(&db), ["content"]);
+    }
+
+    #[test]
+    fn test_multi_track_export_of_stored_activities() {
+        // The case this is for: activities imported one file each, then a
+        // single export holding all of them and a few more.
+        let (dir, db) = near_duplicates_db();
+        let root = dir.path().join("in");
+        let mut keys = vec![];
+        for n in 0..4 {
+            let name = format!("fit/ride-{n}.gpx");
+            keys.push(write(
+                &root,
+                &name,
+                &timed_gpx(&ride(n), T0 + i64::from(n) * 5000),
+            ));
+        }
+        assert_eq!(import_summary(&db, &root), summary(4, 0, 0, 0));
+
+        let mut export = String::from("<gpx>");
+        for n in 0..6 {
+            export.push_str(&exported_track(&ride(n), T0 + i64::from(n) * 5000));
+        }
+        export.push_str("</gpx>");
+        let all = write(&root, "export/all.gpx", &export);
+
+        assert_eq!(import_summary(&db, &root), summary(2, 4, 4, 0));
+        assert_eq!(
+            stored_duplicates(&db),
+            [
+                pair(&all, &keys[0]),
+                pair(&format!("{all}#2"), &keys[1]),
+                pair(&format!("{all}#3"), &keys[2]),
+                pair(&format!("{all}#4"), &keys[3]),
+            ]
+        );
+        assert!(stored_files(&db).contains(&format!("{all}#5")));
+        assert!(stored_files(&db).contains(&format!("{all}#6")));
+
+        // The first track was a duplicate, and the file still counts as
+        // imported.
+        let snap = snapshot(&db);
+        for _ in 0..3 {
+            assert_eq!(import_summary(&db, &root), summary(0, 5, 0, 0));
+            assert_eq!(snapshot(&db), snap);
+        }
+    }
+
+    #[test]
+    fn test_upsert_unique_near_duplicate_from_another_source() {
+        let db = Database::memory().unwrap();
+        let mut conn = db.connection().unwrap();
+        let near = db::Config {
+            near_duplicates: true,
+            ..db::Config::default()
+        };
+
+        let timed = |line: Line, times: Option<(i64, i64)>| RawActivity {
+            point_times: times,
+            ..test_activity(line)
+        };
+        // The ride as re-exported, less the point at `missing`, so that
+        // no two of these are copies of each other.
+        let copy = |missing: usize, times: Option<(i64, i64)>| {
+            let mut moved = ride(0);
+            moved.remove(missing);
+            for point in moved.iter_mut() {
+                point.0 *= 1.0 + 4.7e-10;
+            }
+            timed(moved, times)
+        };
+        let times = Some((T0, T0 + 599));
+
+        let stored = timed(ride(0), times);
+        upsert_unique(&mut conn, "garmin:1", stored, &near).unwrap();
+
+        // The same key again is replaced in place, as ever.
+        assert!(matches!(
+            upsert_unique(&mut conn, "garmin:1", copy(400, times), &near).unwrap(),
+            Upserted::Stored(_)
+        ));
+
+        // Another key is skipped, if that's turned on.
+        let near_of = |of: &str| Upserted::Duplicate {
+            of: of.to_owned(),
+            kind: MatchKind::Near,
+        };
+        assert_eq!(
+            upsert_unique(&mut conn, "upload:b.gpx", copy(300, times), &near).unwrap(),
+            near_of("garmin:1")
+        );
+        let off = db::Config::default();
+        assert!(matches!(
+            upsert_unique(&mut conn, "upload:a.gpx", copy(200, times), &off).unwrap(),
+            Upserted::Stored(_)
+        ));
+
+        // Without times, as from a Strava polyline, there's no telling.
+        assert!(matches!(
+            upsert_unique(&mut conn, "strava:9", copy(500, None), &near).unwrap(),
+            Upserted::Stored(_)
+        ));
+        assert_eq!(stored_files(&db), ["garmin:1", "strava:9", "upload:a.gpx"]);
+
+        // Two stored activities which are near each other, from when it was
+        // off. Importing one of them again finds the other, and leaves that
+        // as the only copy.
+        assert_eq!(
+            upsert_unique(&mut conn, "upload:a.gpx", copy(200, times), &near).unwrap(),
+            near_of("garmin:1")
+        );
+        assert_eq!(stored_files(&db), ["garmin:1", "strava:9"]);
+        assert_eq!(
+            stored_duplicates(&db),
+            [
+                pair("upload:a.gpx", "garmin:1"),
+                pair("upload:b.gpx", "garmin:1")
+            ]
+        );
     }
 }

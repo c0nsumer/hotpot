@@ -615,3 +615,86 @@ fn test_import_skips_duplicate_content() {
     assert_eq!(count.trim(), "3");
     assert_eq!(get_activity_count(&db_path), 3);
 }
+
+#[test]
+fn test_import_near_duplicates_option() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    // A recording, and what another program's export of it looks like:
+    // coordinates a hair off, and a point missing.
+    let track = |scale: f64, skip: usize| {
+        let mut xml = String::from("<gpx><trk><trkseg>\n");
+        for i in 0..300 {
+            if i == skip {
+                continue;
+            }
+            let lat = (52.5 + i as f64 * 0.0001) * scale;
+            let lon = 13.4 * scale;
+            xml.push_str(&format!(
+                "<trkpt lat=\"{lat:.8}\" lon=\"{lon:.8}\"><time>2024-05-01T10:{:02}:{:02}Z</time></trkpt>\n",
+                i / 60,
+                i % 60
+            ));
+        }
+        xml.push_str("</trkseg></trk></gpx>\n");
+        xml
+    };
+
+    let data = temp_dir.path().join("data");
+    for dir in ["one", "two", "three"] {
+        fs::create_dir_all(data.join(dir)).unwrap();
+    }
+    fs::write(data.join("one/original.gpx"), track(1.0, usize::MAX)).unwrap();
+    fs::write(data.join("two/export.gpx"), track(1.0 + 4.7e-10, 150)).unwrap();
+    fs::write(data.join("three/export.gpx"), track(1.0 + 4.7e-10, 100)).unwrap();
+    let dir = |name: &str| data.join(name).to_str().unwrap().to_owned();
+    let duplicate_count = || {
+        let assert = build_subcommand(&db_path, "activities", &["--duplicates", "--count"]);
+        let count = String::from_utf8_lossy(&assert.success().get_output().stdout).into_owned();
+        count.trim().parse::<usize>().unwrap()
+    };
+
+    // Off by default: the export is another activity.
+    build_subcommand(&db_path, "import", &[&dir("one")]).success();
+    build_subcommand(&db_path, "import", &[&dir("two")]).success();
+    assert_eq!(get_activity_count(&db_path), 2);
+    assert_eq!(duplicate_count(), 0);
+
+    // On, and it stays on for the runs after.
+    build_subcommand(&db_path, "import", &["--near-duplicates", &dir("three")]).success();
+    assert_eq!(get_activity_count(&db_path), 2);
+    assert_eq!(duplicate_count(), 1);
+
+    let assert = build_subcommand(&db_path, "activities", &["--duplicates"]).success();
+    let listing = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    let line: serde_json::Value = serde_json::from_str(listing.trim()).unwrap();
+    assert_eq!(line["kind"], "near");
+    assert!(
+        line["file_name"]
+            .as_str()
+            .unwrap()
+            .ends_with("three/export.gpx")
+    );
+    assert!(
+        line["duplicate_of"]
+            .as_str()
+            .unwrap()
+            .ends_with("one/original.gpx")
+    );
+
+    build_subcommand(&db_path, "import", &[&dir("one"), "--reset"]).success();
+    build_subcommand(&db_path, "import", &[&dir("two")]).success();
+    assert_eq!(get_activity_count(&db_path), 1);
+    assert_eq!(duplicate_count(), 1);
+
+    // And off again.
+    build_subcommand(
+        &db_path,
+        "import",
+        &[&dir("three"), "--near-duplicates=false"],
+    )
+    .success();
+    assert_eq!(get_activity_count(&db_path), 2);
+    assert_eq!(duplicate_count(), 1);
+}

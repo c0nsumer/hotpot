@@ -26,7 +26,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::activity::RawActivity;
 use crate::activity_type;
-use crate::track_stats::{TrackPoint, TrackStats};
+use crate::track_stats::{TrackPoint, TrackStats, time_range};
 
 /// Elements which hold only text, per the GPX schema, wherever they appear.
 fn is_free_text(tag: &[u8]) -> bool {
@@ -411,6 +411,7 @@ impl GpxMachine {
             start_time,
             tracks: MultiLineString::new(lines),
             properties,
+            point_times: time_range(&points),
         }))
     }
 }

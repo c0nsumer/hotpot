@@ -313,6 +313,7 @@ mod tests {
             start_time: Some(OffsetDateTime::from_unix_timestamp(start_ts).unwrap()),
             properties: [("total_distance".to_string(), 2.6.into())].into(),
             tracks: geo_types::MultiLineString::from(geo_types::LineString::from(coords)),
+            point_times: None,
         };
         let mut conn = db.connection().unwrap();
         activity::upsert(&mut conn, name, activity, config).unwrap();

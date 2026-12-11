@@ -286,6 +286,7 @@ async fn ingest_activity(
         start_time,
         tracks: parsed.tracks,
         properties,
+        point_times: parsed.point_times,
     };
 
     let mut conn = db.connection()?;

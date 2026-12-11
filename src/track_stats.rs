@@ -75,6 +75,13 @@ impl TrackStats {
     }
 }
 
+/// Timestamps of the first and last points which have one.
+pub fn time_range(points: &[TrackPoint]) -> Option<(i64, i64)> {
+    let first = points.iter().find_map(|p| p.timestamp)?;
+    let last = points.iter().rev().find_map(|p| p.timestamp)?;
+    Some((first, last))
+}
+
 /// Minimum elevation change (in meters) to count as real gain/loss.
 /// Filters GPS elevation noise.
 const ELEVATION_CHANGE_THRESHOLD: f64 = 2.0;

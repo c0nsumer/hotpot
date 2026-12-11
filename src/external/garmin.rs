@@ -255,6 +255,7 @@ impl GarminClient {
             title: meta.activity_name.or(parsed.title),
             tracks: parsed.tracks,
             properties,
+            point_times: parsed.point_times,
         };
 
         let mut conn = db.connection()?;

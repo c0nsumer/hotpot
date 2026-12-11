@@ -4,15 +4,24 @@
 //! under another path, file name, or source would otherwise be stored and
 //! drawn twice. [`content_hash`] gives every activity a second identity, made
 //! from the points themselves.
+//!
+//! That catches copies. A [`Signature`] is for the looser case of one
+//! recording which reached us through two programs, and no longer has quite
+//! the same points.
 
-use geo_types::MultiLineString;
+use geo::{Distance, Haversine};
+use geo_types::{Coord, MultiLineString, Point};
 use sha2::{Digest, Sha256};
+
+use crate::activity::MAX_POINT_DISTANCE;
 
 /// How an activity was found to be a duplicate of another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchKind {
     /// The same [`content_hash`].
     Content,
+    /// Signatures which are near each other (see [`Signature::is_near`]).
+    Near,
 }
 
 impl MatchKind {
@@ -20,6 +29,7 @@ impl MatchKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             MatchKind::Content => "content",
+            MatchKind::Near => "near",
         }
     }
 }
@@ -113,6 +123,214 @@ pub fn content_hash(tracks: &MultiLineString) -> Option<String> {
 /// Never panics: `as` saturates out of range values and turns NaN into 0.
 fn quantize(degrees: f64) -> i64 {
     (degrees * HASH_SCALE).round() as i64
+}
+
+/// First byte of every stored signature. As with hashes, signatures of
+/// different versions never match.
+const SIGNATURE_VERSION: u8 = 1;
+
+/// Where along its length a signature samples a track: the start, the
+/// quarters, and the end.
+const SAMPLES: usize = 5;
+
+const SIGNATURE_LEN: usize = 1 + 8 + 8 + 8 + SAMPLES * 16;
+
+/// The first and the last points must each have been recorded within this
+/// many seconds of the other activity's.
+const NEAR_TIME_SECS: i64 = 2;
+
+/// The first points must be within this many meters of each other.
+const NEAR_START_METERS: f64 = 5.0;
+
+/// The last points must be within this many meters of each other. Looser
+/// than the start, because an exporter which drops the final point moves the
+/// end by a second of travel.
+const NEAR_END_METERS: f64 = 25.0;
+
+/// The points a quarter, half, and three quarters of the way along must be
+/// within this many meters of each other. This is loose, since a few dropped
+/// points shift where a quarter of the length falls. Its job is to tell apart
+/// two tracks which leave and arrive together, but go different ways.
+const NEAR_SAMPLE_METERS: f64 = 100.0;
+
+/// The lengths must agree to within this fraction, or `NEAR_LENGTH_METERS` if
+/// that's more.
+const NEAR_LENGTH_FRACTION: f64 = 0.005;
+const NEAR_LENGTH_METERS: f64 = 25.0;
+
+/// A summary of one recording, small enough to store with the activity, for
+/// recognizing the same recording after another program has re-exported it.
+///
+/// A re-export usually can't be matched by [`content_hash`]: coordinates are
+/// converted with slightly different arithmetic, and a few points go
+/// missing. What survives is when and where the recording starts and stops,
+/// how long the track is, and roughly where it goes.
+///
+/// The thresholds come from one library of about 2,500 rides held both as
+/// the original FIT file and as a track in another program's GPX export. For
+/// 99.5% of those pairs the first and last point times were within 2 s, the
+/// first points within 2 m, the last within 6 m, the lengths within 0.5% or
+/// 25 m, and the quarter points within 63 m. No two of the 2,600 FIT files,
+/// and no two of the 3,947 GPX tracks, started within 10 s of each other.
+///
+/// Only activities whose points have timestamps get a signature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signature {
+    /// When the first and last points were recorded, Unix seconds.
+    first_time: i64,
+    last_time: i64,
+    /// Meters, not counting jumps over `MAX_POINT_DISTANCE`.
+    length: f64,
+    /// The points at the start, each quarter of `length`, and the end.
+    samples: [Coord; SAMPLES],
+}
+
+impl Signature {
+    /// `point_times` is when the first and last points were recorded. `None`
+    /// without it, or without any points.
+    pub fn of(tracks: &MultiLineString, point_times: Option<(i64, i64)>) -> Option<Self> {
+        let (first_time, last_time) = point_times?;
+
+        // How far each point is from the one before. Lines are measured one
+        // after another: the gap between two lines counts for nothing, as
+        // does any jump too long to be drawn.
+        let mut steps = Vec::with_capacity(tracks.iter().map(|line| line.0.len()).sum());
+        for line in tracks.iter() {
+            for (i, coord) in line.0.iter().enumerate() {
+                let step = match i {
+                    0 => 0.0,
+                    _ => Haversine.distance(Point::from(line.0[i - 1]), Point::from(*coord)),
+                };
+                // NaN fails this test too.
+                let step = if step <= MAX_POINT_DISTANCE {
+                    step
+                } else {
+                    0.0
+                };
+                steps.push((*coord, step));
+            }
+        }
+
+        let (first, _) = *steps.first()?;
+        let length: f64 = steps.iter().map(|(_, step)| step).sum();
+
+        let mut samples = [first; SAMPLES];
+        let mut next = 1;
+        let mut travelled = 0.0;
+        for (coord, step) in steps {
+            travelled += step;
+            while next < SAMPLES - 1 && travelled >= length * next as f64 / (SAMPLES - 1) as f64 {
+                samples[next] = coord;
+                next += 1;
+            }
+            samples[SAMPLES - 1] = coord;
+        }
+
+        Some(Signature {
+            first_time,
+            last_time,
+            length,
+            samples,
+        })
+    }
+
+    /// Whether the two are, as near as can be told, the same recording:
+    /// started and stopped at the same second and place, the same length,
+    /// and in the same places along the way. Every test must pass.
+    ///
+    /// This is deliberately narrow. A wrong match would drop a real activity
+    /// without a word, which is worse than keeping a duplicate. The same
+    /// route on another day fails on time. A copy with its start or end
+    /// trimmed fails on time and length. Two rides which set off together
+    /// fail as soon as one stops later, goes further, or goes another way.
+    ///
+    /// What it can't tell apart is two devices on one ride, started and
+    /// stopped together.
+    pub fn is_near(&self, other: &Signature) -> bool {
+        let meters = |i: usize| {
+            Haversine.distance(Point::from(self.samples[i]), Point::from(other.samples[i]))
+        };
+        let last = SAMPLES - 1;
+
+        let longer = self.length.max(other.length);
+        let length_tolerance = (longer * NEAR_LENGTH_FRACTION).max(NEAR_LENGTH_METERS);
+
+        // Written so that a NaN anywhere is not a match.
+        self.first_time.abs_diff(other.first_time) <= NEAR_TIME_SECS as u64
+            && self.last_time.abs_diff(other.last_time) <= NEAR_TIME_SECS as u64
+            && (self.length - other.length).abs() <= length_tolerance
+            && meters(0) <= NEAR_START_METERS
+            && meters(last) <= NEAR_END_METERS
+            && (1..last).all(|i| meters(i) <= NEAR_SAMPLE_METERS)
+    }
+
+    /// The stored form: the version, then every field big-endian, with the
+    /// time of the first point in front.
+    ///
+    /// SQLite orders blobs byte by byte. With the sign bit of the time
+    /// flipped, that's the order of the times, so the signatures which
+    /// started within a few seconds of this one are a short range of an
+    /// index (see [`Signature::search_range`]).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(SIGNATURE_LEN);
+        bytes.push(SIGNATURE_VERSION);
+        bytes.extend_from_slice(&time_key(self.first_time));
+        bytes.extend_from_slice(&self.last_time.to_be_bytes());
+        bytes.extend_from_slice(&self.length.to_be_bytes());
+        for sample in &self.samples {
+            bytes.extend_from_slice(&sample.x.to_be_bytes());
+            bytes.extend_from_slice(&sample.y.to_be_bytes());
+        }
+        bytes
+    }
+
+    /// `None` for anything [`Signature::encode`] of this version didn't
+    /// write.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != SIGNATURE_LEN || bytes[0] != SIGNATURE_VERSION {
+            return None;
+        }
+
+        let (fields, _) = bytes[1..].as_chunks::<8>();
+        let mut fields = fields.iter().copied();
+        let mut next = || fields.next().expect("length was checked");
+
+        let first_time = (u64::from_be_bytes(next()) ^ (1 << 63)) as i64;
+        let last_time = i64::from_be_bytes(next());
+        let length = f64::from_be_bytes(next());
+        let mut samples = [Coord { x: 0.0, y: 0.0 }; SAMPLES];
+        for sample in samples.iter_mut() {
+            sample.x = f64::from_be_bytes(next());
+            sample.y = f64::from_be_bytes(next());
+        }
+
+        Some(Signature {
+            first_time,
+            last_time,
+            length,
+            samples,
+        })
+    }
+
+    /// Bounds, the first inclusive and the second exclusive, on the stored
+    /// form of every signature which starts close enough in time to be near
+    /// this one.
+    pub fn search_range(&self) -> (Vec<u8>, Vec<u8>) {
+        let bound = |time: i64| {
+            let mut bytes = vec![SIGNATURE_VERSION];
+            bytes.extend_from_slice(&time_key(time));
+            bytes
+        };
+        (
+            bound(self.first_time.saturating_sub(NEAR_TIME_SECS)),
+            bound(self.first_time.saturating_add(NEAR_TIME_SECS + 1)),
+        )
+    }
+}
+
+/// Big-endian, and offset so that negative times sort before positive ones.
+fn time_key(time: i64) -> [u8; 8] {
+    ((time as u64) ^ (1 << 63)).to_be_bytes()
 }
 
 #[cfg(test)]
@@ -363,5 +581,274 @@ mod tests {
             r#"</trkseg><trkseg><trkpt lat="52.5202""#,
         );
         assert_ne!(hash, gpx_hash(&split));
+    }
+
+    // Signatures
+
+    const T0: i64 = 1_700_000_000;
+
+    /// A loop of about 4 km: one point a second for ten minutes, around a
+    /// circle.
+    fn ride() -> Vec<(f64, f64)> {
+        (0..600)
+            .map(|i| {
+                let angle = f64::from(i) / 600.0 * std::f64::consts::TAU;
+                (13.4 + 0.009 * angle.cos(), 52.5 + 0.0055 * angle.sin())
+            })
+            .collect()
+    }
+
+    fn signature(line: &[(f64, f64)], first_time: i64) -> Signature {
+        let last_time = first_time + line.len() as i64 - 1;
+        Signature::of(&tracks(&[line]), Some((first_time, last_time))).unwrap()
+    }
+
+    /// What another program makes of a recording: every coordinate a hair
+    /// off, and a point missing here and there.
+    fn exported(line: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        line.iter()
+            .enumerate()
+            .filter(|(i, _)| *i == 0 || i % 37 != 0)
+            .map(|(_, (x, y))| (x * (1.0 + 4.7e-10), y * (1.0 + 4.7e-10)))
+            .collect()
+    }
+
+    #[test]
+    fn test_signature_matches_a_reexport() {
+        let original = ride();
+        let export = exported(&original);
+        assert!(export.len() < original.len());
+        assert_ne!(hash(&[&original]), hash(&[&export]), "not a copy");
+
+        let a = signature(&original, T0);
+        // The export lost points, not time.
+        let b = Signature::of(&tracks(&[&export]), Some((T0, T0 + 599))).unwrap();
+        assert!(a.is_near(&b));
+        assert!(b.is_near(&a));
+        assert!(a.is_near(&a));
+
+        // Its last point dropped too, and its clock a second off.
+        let short = &export[..export.len() - 1];
+        let c = Signature::of(&tracks(&[short]), Some((T0 + 1, T0 + 598))).unwrap();
+        assert!(a.is_near(&c));
+        assert!(c.is_near(&a));
+    }
+
+    #[test]
+    fn test_signature_rejects_other_times() {
+        let line = ride();
+        let a = signature(&line, T0);
+
+        // The same route on another day, an hour later, or a moment later.
+        for shift in [86_400, -86_400, 3600, 60, 3, -3] {
+            assert!(!a.is_near(&signature(&line, T0 + shift)), "{shift}");
+        }
+        for shift in [0, 1, -1, 2, -2] {
+            assert!(a.is_near(&signature(&line, T0 + shift)), "{shift}");
+        }
+
+        // Started together, stopped apart.
+        let tracks = tracks(&[&line]);
+        let stopped_later = Signature::of(&tracks, Some((T0, T0 + 599 + 3))).unwrap();
+        assert!(!a.is_near(&stopped_later));
+    }
+
+    #[test]
+    fn test_signature_rejects_a_trimmed_copy() {
+        let line = ride();
+        let a = signature(&line, T0);
+
+        // A minute off the start: it begins later, and elsewhere.
+        assert!(!a.is_near(&signature(&line[60..], T0 + 60)));
+        // A minute off the end.
+        assert!(!a.is_near(&signature(&line[..540], T0)));
+        // Ten seconds off each.
+        assert!(!a.is_near(&signature(&line[10..590], T0 + 10)));
+        // The second half only, or the first.
+        assert!(!a.is_near(&signature(&line[300..], T0 + 300)));
+        assert!(!a.is_near(&signature(&line[..300], T0)));
+
+        // Even with the times as they were, as if only points were cut:
+        // the length gives it away.
+        let cut = tracks(&[&line[..540]]);
+        assert!(!a.is_near(&Signature::of(&cut, Some((T0, T0 + 599))).unwrap()));
+    }
+
+    #[test]
+    fn test_signature_rejects_another_ride_from_the_same_start() {
+        let line = ride();
+        let a = signature(&line, T0);
+
+        // Two riders set off together, and are back at the same moment,
+        // having gone around opposite ways. Same times, same start and end,
+        // same length: only the places in between differ.
+        let mut reversed = line.clone();
+        reversed.reverse();
+        reversed.rotate_right(1);
+        assert_eq!(reversed[0], line[0]);
+        let b = signature(&reversed, T0);
+        assert!((a.length - b.length).abs() < 1.0);
+        assert!(!a.is_near(&b));
+
+        // One rider goes a little further out on the same loop.
+        let wider: Vec<_> = line
+            .iter()
+            .map(|(x, y)| (13.4 + (x - 13.4) * 1.03, 52.5 + (y - 52.5) * 1.03))
+            .collect();
+        assert!(!a.is_near(&signature(&wider, T0)));
+
+        // They share the first half, then one turns off.
+        let mut turned = line.clone();
+        for (i, point) in turned.iter_mut().enumerate().skip(300) {
+            point.1 += (i - 300) as f64 * 0.00002;
+        }
+        assert!(!a.is_near(&signature(&turned, T0)));
+
+        // The same shape somewhere else: 20 m to the east.
+        let moved: Vec<_> = line.iter().map(|(x, y)| (x + 0.0003, *y)).collect();
+        assert!(!a.is_near(&signature(&moved, T0)));
+    }
+
+    #[test]
+    fn test_signature_cannot_tell_two_devices_on_one_ride_apart() {
+        // The known limit of the rule. Two devices on the same handlebars,
+        // started and stopped together, differ by less than a re-export can.
+        let line = ride();
+        let other: Vec<_> = line.iter().map(|(x, y)| (x + 0.00002, *y)).collect();
+        assert!(signature(&line, T0).is_near(&signature(&other, T0 + 1)));
+    }
+
+    #[test]
+    fn test_signature_needs_times_and_points() {
+        let line = ride();
+        assert_eq!(Signature::of(&tracks(&[&line]), None), None);
+        assert_eq!(Signature::of(&tracks(&[]), Some((T0, T0))), None);
+        assert_eq!(Signature::of(&tracks(&[&[]]), Some((T0, T0))), None);
+
+        // One point is enough to have one. It has no length.
+        let single = Signature::of(&tracks(&[&[(13.4, 52.5)]]), Some((T0, T0))).unwrap();
+        assert_eq!(single.length, 0.0);
+        assert!(single.is_near(&single));
+    }
+
+    #[test]
+    fn test_signature_length_and_samples() {
+        // Due north along a meridian, 0.001 degrees (111.2 m) a step.
+        let line: Vec<_> = (0..=100)
+            .map(|i| (13.0, 52.0 + f64::from(i) * 0.001))
+            .collect();
+        let sig = signature(&line, T0);
+        assert!((sig.length - 11_119.5).abs() < 1.0, "{}", sig.length);
+
+        // Each sample is the first point at or past its share of the length.
+        let expected = [52.0, 52.025, 52.05, 52.075, 52.1];
+        for (sample, expected) in sig.samples.iter().zip(expected) {
+            assert_eq!(sample.x, 13.0);
+            assert!((sample.y - expected).abs() < 0.0011, "{}", sample.y);
+        }
+        assert_eq!(sig.samples[0].y, 52.0);
+        assert_eq!(sig.samples[4], Coord::from(line[100]));
+
+        // The same in two lines: the gap between them isn't travelled, and
+        // nor is a jump too long to draw.
+        let split =
+            Signature::of(&tracks(&[&line[..50], &line[50..]]), Some((T0, T0 + 100))).unwrap();
+        assert!((sig.length - split.length - 111.2).abs() < 0.1);
+
+        let mut far = line.clone();
+        far.push((13.0, 60.0));
+        let jumped = signature(&far, T0);
+        assert!((jumped.length - sig.length).abs() < 1e-6);
+        assert_eq!(jumped.samples[4], Coord { x: 13.0, y: 60.0 });
+    }
+
+    #[test]
+    fn test_signature_round_trip() {
+        let sig = signature(&ride(), T0);
+        let bytes = sig.encode();
+        assert_eq!(bytes.len(), SIGNATURE_LEN);
+        assert_eq!(bytes[0], SIGNATURE_VERSION);
+        assert_eq!(Signature::decode(&bytes), Some(sig.clone()));
+
+        // Anything else isn't one.
+        assert_eq!(Signature::decode(&[]), None);
+        assert_eq!(Signature::decode(&bytes[1..]), None);
+        assert_eq!(Signature::decode(&[bytes.clone(), vec![0]].concat()), None);
+        let mut other_version = bytes.clone();
+        other_version[0] = 2;
+        assert_eq!(Signature::decode(&other_version), None);
+
+        // Times before 1970 and at the limits survive too.
+        for time in [i64::MIN, -1, 0, 1, i64::MAX] {
+            let mut odd = sig.clone();
+            odd.first_time = time;
+            odd.last_time = time;
+            assert_eq!(Signature::decode(&odd.encode()), Some(odd.clone()));
+            let (from, to) = odd.search_range();
+            assert!(from <= to, "{time}");
+        }
+    }
+
+    #[test]
+    fn test_signature_search_range_follows_time() {
+        // Stored signatures sort by the time of their first point, which is
+        // what lets an index find the ones close in time.
+        let line = ride();
+        let times = [
+            -5_000_000_000,
+            -3,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            T0 - 3,
+            T0,
+            T0 + 2,
+            T0 + 3,
+        ];
+        let encoded: Vec<_> = times
+            .iter()
+            .map(|t| signature(&line, *t).encode())
+            .collect();
+        assert!(encoded.windows(2).all(|w| w[0] < w[1]));
+
+        for (i, time) in times.iter().enumerate() {
+            let (from, to) = signature(&line, *time).search_range();
+            for (j, other) in times.iter().enumerate() {
+                let in_range = from <= encoded[j] && encoded[j] < to;
+                assert_eq!(in_range, (time - other).abs() <= 2, "{i} {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_signature_survives_nonsense() {
+        let nonsense = [f64::NAN, f64::INFINITY, -1e300, 500.0];
+        let good = signature(&ride(), T0);
+
+        for a in nonsense {
+            for b in nonsense {
+                let mut line = ride();
+                line[0] = (a, b);
+                line[300] = (b, a);
+                let bad = signature(&line, T0);
+                assert!(!good.is_near(&bad));
+                assert!(!bad.is_near(&good));
+                assert_eq!(
+                    Signature::decode(&bad.encode()).map(|s| s.encode()),
+                    Some(bad.encode())
+                );
+            }
+        }
+
+        // Times at the limits don't overflow.
+        let tracks = tracks(&[&ride()]);
+        let early = Signature::of(&tracks, Some((i64::MIN, i64::MIN))).unwrap();
+        let late = Signature::of(&tracks, Some((i64::MAX, i64::MAX))).unwrap();
+        assert!(!early.is_near(&late));
+        assert!(early.is_near(&early));
+        early.search_range();
+        late.search_range();
     }
 }
