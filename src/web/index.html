@@ -182,9 +182,15 @@
             window.history.replaceState(null, "", "#" + parts.join("&"));
         }
 
+        // Used until a basemap or gradient is picked, so the map follows the theme
+        const themeDefaults = {
+            dark: { basemap: "dark", color: "orange" },
+            light: { basemap: "positron", color: "rust" },
+        };
+
         const map = new maplibregl.Map({
             container: "map",
-            style: "https://tiles.openfreemap.org/styles/dark",
+            style: `https://tiles.openfreemap.org/styles/${themeDefaults[currentTheme()].basemap}`,
             center: [0, 0],
             hash: "map",
         });
@@ -216,6 +222,10 @@
             nodes.presetSelect.append(group);
         }
 
+        const basemapTheme = (basemap) =>
+            [...nodes.basemapSelect.options].find((o) => o.value === basemap)
+                ?.parentElement.dataset.theme;
+
         const { color: hashColor, gradient: hashGradient, ...hashParams } = getUrlHashParameters();
         const hashStops = parseGradient(hashGradient);
 
@@ -223,22 +233,30 @@
             before: null,
             after: null,
             size: "512",
-            basemap: "dark",
+            basemap: null,
             filter: null,
             rasterUrl: null,
             ...hashParams,
-            color: hashStops ? null : presets[hashColor] ? hashColor : "orange",
+            color: !hashStops && presets[hashColor] ? hashColor : null,
             gradient: hashStops
                 ? formatGradient(hashStops.toSorted((a, b) => a.value - b.value))
                 : null,
 
-            $rasterUrl: ({ basemap, rasterUrl }) =>
-                basemap === "raster" && rasterUrl
+            $basemap: ({ basemap }) =>
+                basemap ?? themeDefaults[currentTheme()].basemap,
+            $color: ({ color, gradient, $basemap }) =>
+                color ??
+                (gradient
+                    ? null
+                    : themeDefaults[basemapTheme($basemap) ?? "dark"].color),
+
+            $rasterUrl: ({ $basemap, rasterUrl }) =>
+                $basemap === "raster" && rasterUrl
                     ? rasterUrl.replace("{r}", "@2x").replace("{ext}", "png")
                     : null,
 
-            $styleUrl: ({ basemap, $rasterUrl }) => {
-                switch (basemap) {
+            $styleUrl: ({ $basemap, $rasterUrl }) => {
+                switch ($basemap) {
                     case "none-black":
                         return mapStyleBlack;
                     case "none-white":
@@ -267,20 +285,21 @@
                     case "positron":
                     case "fiord":
                     case "bright":
-                        return `https://tiles.openfreemap.org/styles/${basemap}`;
+                        return `https://tiles.openfreemap.org/styles/${$basemap}`;
                     default:
-                        return `https://basemaps.cartocdn.com/gl/${basemap}-gl-style/style.json`;
+                        return `https://basemaps.cartocdn.com/gl/${$basemap}-gl-style/style.json`;
                 }
             },
-            $stops: ({ color, gradient }) => gradient ?? presets[color],
-            $queryString: ({ before, after, filter, color, gradient }) =>
-                encodeQueryString({ before, after, filter, color, gradient }),
+            $stops: ({ $color, gradient }) => gradient ?? presets[$color],
+            $queryString: ({ before, after, filter, $color, gradient }) =>
+                encodeQueryString({ before, after, filter, color: $color, gradient }),
             $tileUrl: ({ $queryString }) =>
                 "/tile/{z}/{x}/{y}{ratio}?" + $queryString,
         })
-            .watch(["basemap"], ({ basemap }) => {
+            .watch(["$basemap"], ({ $basemap }) => {
+                nodes.basemapSelect.value = $basemap;
                 nodes.rasterUrl.style.display =
-                    basemap === "raster" ? "grid" : "none";
+                    $basemap === "raster" ? "grid" : "none";
             })
             .watch(["$styleUrl", "$tileUrl", "size"], ({ $styleUrl }) => {
                 map.setStyle($styleUrl);
@@ -322,9 +341,9 @@
             },
         );
 
-        options.watch(["$stops", "color"], ({ $stops, color }) => {
+        options.watch(["$stops", "$color"], ({ $stops, $color }) => {
             gradientEditor.setValue($stops);
-            nodes.presetSelect.value = color ?? "custom";
+            nodes.presetSelect.value = $color ?? "custom";
         });
 
         const inspector = globalThis.INSPECT_ENABLED
@@ -375,9 +394,16 @@
 
         // Theme is a per-browser preference, so it's kept out of the URL hash
         nodes.themeSelect.value = themePreference;
-        nodes.themeSelect.addEventListener("input", () =>
-            setThemePreference(nodes.themeSelect.value),
-        );
+        nodes.themeSelect.addEventListener("input", () => {
+            setThemePreference(nodes.themeSelect.value);
+            updateThemeDefaults();
+        });
+        darkModeQuery.addEventListener("change", () => updateThemeDefaults());
+
+        // Assigning re-derives $basemap and $color for the current theme
+        function updateThemeDefaults() {
+            options.basemap = options.basemap;
+        }
 
         // Wire up form to reactive data stuff
         document.querySelectorAll("#map-overlay [key]").forEach((el) => {
