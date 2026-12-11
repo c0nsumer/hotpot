@@ -331,3 +331,134 @@ fn test_filter_not_equal() {
         "Should not contain fit (manufacturer=garmin)"
     );
 }
+
+#[test]
+fn test_export_pmtiles() {
+    use pmtiles::{PmTilesReader, TileCoord, TileType};
+
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let output_file = temp_dir.path().join("heatmap.pmtiles");
+    let tile_file = temp_dir.path().join("tile.png");
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+
+    let assert = build_subcommand(
+        &db_path,
+        "export",
+        &[
+            output_file.to_str().unwrap(),
+            "--max-zoom=11",
+            "--tile-size=256",
+            "--gradient=orange",
+            "--name=Test heatmap",
+            "--attribution=me",
+        ],
+    );
+    let result = assert.success();
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(stdout.starts_with("Exported "), "got: {stdout}");
+
+    let reader = PmTilesReader::new_with_path(&output_file).unwrap();
+
+    let header = reader.get_header();
+    assert_eq!(header.spec_version(), 3);
+    assert_eq!(header.tile_type, TileType::Png);
+    // The fixture activities are too short to draw anything below zoom 2 at
+    // this size, and blank tiles are left out.
+    assert_eq!((header.min_zoom, header.max_zoom), (2, 11));
+    assert!(header.clustered());
+    assert!(header.min_longitude < header.max_longitude);
+    assert!(header.min_latitude < header.max_latitude);
+    assert!((header.min_longitude..=header.max_longitude).contains(&header.center_longitude));
+    assert!((header.min_latitude..=header.max_latitude).contains(&header.center_latitude));
+    assert_eq!(header.n_addressed_tiles().map(|n| n.get()), Some(24));
+    assert_ne!(header.leaf_offset(), 0);
+
+    let metadata: serde_json::Value =
+        serde_json::from_str(&reader.get_metadata().unwrap()).unwrap();
+    assert_eq!(metadata["name"], "Test heatmap");
+    assert_eq!(metadata["attribution"], "me");
+    assert_eq!(metadata["format"], "png");
+    assert_eq!(metadata.get("description"), None);
+
+    // The archived tile should be identical to one rendered directly.
+    let archived = reader
+        .get_tile(TileCoord::new(10, 174, 408).unwrap())
+        .unwrap()
+        .expect("tile with activity data");
+    assert_eq!(
+        reader.get_tile(TileCoord::new(0, 0, 0).unwrap()).unwrap(),
+        None
+    );
+
+    let decoder = png::Decoder::new(std::io::Cursor::new(&archived));
+    let mut png_reader = decoder.read_info().unwrap();
+    assert_eq!(png_reader.info().width, 256);
+    assert_eq!(png_reader.info().color_type, png::ColorType::Indexed);
+    let mut pixels = vec![0; png_reader.output_buffer_size().unwrap()];
+    png_reader.next_frame(&mut pixels).unwrap();
+    assert!(pixels.iter().any(|&px| px > 0), "tile should have data");
+
+    build_subcommand(
+        &db_path,
+        "tile",
+        &[
+            "10/174/408",
+            "--width=256",
+            "--gradient=1:fc4a1a;10:f7b733;50:fdedce",
+            "--output",
+            tile_file.to_str().unwrap(),
+        ],
+    )
+    .success();
+    assert_eq!(archived.as_ref(), fs::read(&tile_file).unwrap().as_slice());
+}
+
+#[test]
+fn test_export_pmtiles_invalid_options() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let output_file = temp_dir.path().join("heatmap.pmtiles");
+    let output = output_file.to_str().unwrap();
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+
+    for args in [
+        // Above the highest stored zoom
+        &[output, "--max-zoom=17"][..],
+        &[output, "--min-zoom=9", "--max-zoom=8"],
+        &[output, "--tile-size=300"],
+        &[output, "--gradient=nope"],
+        // Inverted, then out of range
+        &[output, "--bounds=10,10,-10,-10"],
+        &[output, "--bounds=-10,-95,10,10"],
+        // Matches nothing
+        &[output, "--before=1990-01-01"],
+        &[output, "--bounds=-1,-1,1,1", "--min-zoom=10"],
+    ] {
+        build_subcommand(&db_path, "export", args).failure();
+        assert!(!output_file.exists(), "{args:?} left a file behind");
+    }
+}
+
+#[test]
+fn test_export_pmtiles_with_empty_db() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let output_file = temp_dir.path().join("heatmap.pmtiles");
+
+    // Ensure the DB exists, but doesn't actually contain any activities.
+    build_subcommand(
+        &db_path,
+        "import",
+        &[&format!("{}activities/no_track_data.tcx", TEST_DATA_DIR)],
+    )
+    .success();
+
+    let assert = build_subcommand(&db_path, "export", &[output_file.to_str().unwrap()]);
+    let result = assert.failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("no activity data to export"), "{stderr}");
+    assert!(!output_file.exists());
+}
