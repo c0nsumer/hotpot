@@ -34,6 +34,7 @@ walkdir = "2.4.0"
 tracing-subscriber = "0.3.17"
 tracing = { version = "0.1.37", features = [] }
 png = "0.18"
+pmtiles = { version = "0.28.1", default-features = false, features = ["write"] }
 zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

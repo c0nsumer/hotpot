@@ -253,6 +253,11 @@ impl TileRaster {
     pub fn encode_png(&self, gradient: &LinearGradient) -> Vec<u8> {
         encode_indexed_png(&self.pixels, self.width, self.width, gradient)
     }
+
+    /// True if no pixel was drawn, eg: when a mask hides every point.
+    pub fn is_empty(&self) -> bool {
+        self.pixels.iter().all(|&px| px == 0)
+    }
 }
 
 fn encode_indexed_png(

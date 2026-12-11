@@ -99,6 +99,25 @@ hotpot render \
 To construct the bounds, use a tool such as
 [Klokantech bounding box](https://boundingbox.klokantech.com/).
 
+To export the whole heatmap as a single [PMTiles](https://docs.protomaps.com/pmtiles/)
+archive of raster tiles, which can be hosted as a static file and viewed
+without running the tile server:
+
+```bash
+hotpot export heatmap.pmtiles
+
+# Or only part of it
+hotpot export heatmap.pmtiles \
+    --bounds='-120.7196,32.2459,-116.9234,35.1454' \
+    --min-zoom 6 \
+    --max-zoom 14 \
+    --filter 'activity_type = ride' \
+    --gradient orange
+```
+
+Only tiles containing activity data are written, and hidden areas are applied
+the same way as with the tile server.
+
 For full details about the CLI, run `hotpot --help`.
 
 ## Customization

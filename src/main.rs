@@ -2,6 +2,7 @@ use std::backtrace::BacktraceStatus;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use anyhow::{Result, anyhow};
 use clap::{Args, Parser, Subcommand};
@@ -10,6 +11,7 @@ use time::Date;
 use hotpot::activity::PropertySource;
 
 use hotpot::db::{ActivityFilter, Database};
+use hotpot::export::ExportOptions;
 use hotpot::external::garmin::{GarminAuth, GarminClient};
 use hotpot::external::intervals_icu::{IntervalsIcuAuth, IntervalsIcuClient};
 use hotpot::filter::PropertyFilter;
@@ -35,6 +37,12 @@ enum Commands {
 
     /// Render an arbitrary region, defined by a bounding box.
     Render(RenderCmdArgs),
+
+    /// Export the heatmap as a PMTiles archive of raster tiles.
+    ///
+    /// The archive is a single static file which can be hosted anywhere or
+    /// opened by PMTiles-aware map viewers, without running a tile server.
+    Export(ExportCmdArgs),
 
     /// Start an XYZ raster tile server.
     Serve(ServeCmdArgs),
@@ -182,6 +190,77 @@ struct RenderCmdArgs {
     /// Path to output image.
     #[arg(short, long, default_value = "tile.png")]
     output: PathBuf,
+}
+
+#[derive(Args)]
+struct ExportCmdArgs {
+    /// Path to output PMTiles archive.
+    output: PathBuf,
+
+    /// Lowest zoom level to export.
+    #[arg(long, default_value = "0")]
+    min_zoom: u8,
+
+    /// Highest zoom level to export. Defaults to the highest zoom level
+    /// stored in the database.
+    #[arg(long)]
+    max_zoom: Option<u8>,
+
+    /// Only export tiles within these coordinates, in order of
+    /// "west,south,east,north". Defaults to everything.
+    #[arg(long = "bounds")]
+    viewport: Option<WebMercatorViewport>,
+
+    /// Width of each tile in pixels (256, 512, or 1024).
+    #[arg(short = 's', long, default_value = "512")]
+    tile_size: u32,
+
+    /// Select activities before this date (YYYY-MM-DD).
+    #[arg(short, long, value_parser = date::try_parse)]
+    before: Option<Date>,
+
+    /// Select activities after this date (YYYY-MM-DD).
+    #[arg(short, long, value_parser = date::try_parse)]
+    after: Option<Date>,
+
+    /// Filter activities by arbitrary metadata properties
+    ///
+    /// Examples:
+    ///   activity_type in [ride, "gravel ride"]
+    ///   elev_gain > 1000 || distance > 200
+    ///   "Total Duration" > 240 && has? heart_rate
+    #[arg(short = 'f', long = "filter", verbatim_doc_comment)]
+    filter: Option<PropertyFilter>,
+
+    /// Color gradient to use for heatmap.
+    ///
+    /// Either the name of a preset (such as `orange` or `pinkish`), or a
+    /// string of threshold values and colors, separated by `;`. Colors may be
+    /// written as `RGB`, `RRGGBB`, or `RRGGBBAA`
+    ///
+    /// For example: `0:001122;25:789;50:334455;75:ffffff33`
+    #[arg(short, long, value_parser = parse_gradient_or_preset)]
+    gradient: Option<LinearGradient>,
+
+    /// Name of the tileset, stored in the archive's metadata.
+    #[arg(long, default_value = "hotpot")]
+    name: String,
+
+    /// Description of the tileset, stored in the archive's metadata.
+    #[arg(long)]
+    description: Option<String>,
+
+    /// Attribution to show on the map, stored in the archive's metadata.
+    #[arg(long)]
+    attribution: Option<String>,
+}
+
+fn parse_gradient_or_preset(value: &str) -> Result<LinearGradient> {
+    match raster::preset(value) {
+        Some(preset) => Ok(preset.gradient.clone()),
+        None => LinearGradient::from_str(value)
+            .map_err(|err| anyhow!("{err}, and no preset has this name")),
+    }
 }
 
 #[derive(Args)]
@@ -369,6 +448,7 @@ fn run() -> Result<()> {
 
     match opts.cmd {
         Commands::Activities(args) => command_activity_info(opts.global, args)?,
+        Commands::Export(args) => command_export(opts.global, args)?,
         Commands::Fetch(args) => command_fetch(opts.global, args)?,
         Commands::Import(args) => command_import_activities(opts.global, args)?,
         Commands::Mask(args) => command_mask(opts.global, args)?,
@@ -490,6 +570,44 @@ fn command_render_view(global: GlobalOpts, args: RenderCmdArgs) -> Result<()> {
 
     let png = raster::render_view(viewport, &gradient, width, height, &filter, &db, &config)?;
     file.write_all(&png)?;
+    Ok(())
+}
+
+fn command_export(global: GlobalOpts, args: ExportCmdArgs) -> Result<()> {
+    let ExportCmdArgs {
+        output,
+        min_zoom,
+        max_zoom,
+        viewport,
+        tile_size,
+        before,
+        after,
+        filter,
+        gradient,
+        name,
+        description,
+        attribution,
+    } = args;
+    let db = global.database_ro()?;
+    let config = db.load_config()?;
+    let filter = ActivityFilter::new(before, after, filter);
+    let opts = ExportOptions {
+        min_zoom: Some(min_zoom),
+        max_zoom,
+        tile_size,
+        bounds: viewport,
+        gradient: gradient.unwrap_or_else(|| PINKISH.gradient.clone()),
+        name,
+        description,
+        attribution,
+    };
+
+    let summary = export::export_pmtiles(&output, &opts, &filter, &db, &config)?;
+    println!(
+        "Exported {} tiles to {}",
+        summary.tile_count(),
+        output.display()
+    );
     Ok(())
 }
 
