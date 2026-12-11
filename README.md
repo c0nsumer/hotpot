@@ -230,6 +230,10 @@ hotpot import path/to/activities/
 You can re-run `import` multiple times on the same directory, Hotpot
 deduplicates imported activities as long as they share the same name.
 
+A GPX file with more than one track (eg: a full history exported from another
+app) imports as one activity per track. Each track after the first is stored as
+`<file>#<n>`, where `n` is the track's position in the file.
+
 ### HTTP upload
 
 To enable HTTP uploads, run the server with the `--upload` flag. You can then `POST`
