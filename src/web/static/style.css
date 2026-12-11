@@ -119,6 +119,18 @@ body {
     filter: invert(1);
 }
 
+.modal-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+    cursor: pointer;
+    font-size: var(--text-xs);
+
+    &:hover {
+        opacity: 0.85;
+    }
+}
+
 /* Settings panel */
 
 #map-overlay,
@@ -145,18 +157,6 @@ body {
     overflow: auto;
     z-index: 999;
     -webkit-tap-highlight-color: transparent;
-
-    .modal-link {
-        color: var(--accent);
-        text-decoration: underline;
-        text-underline-offset: 0.2em;
-        cursor: pointer;
-        font-size: var(--text-xs);
-
-        &:hover {
-            opacity: 0.85;
-        }
-    }
 
     .panel {
         --icon-size: 1rem;
@@ -412,6 +412,80 @@ body {
         display: flex;
         align-items: center;
         gap: 0.25rem;
+    }
+
+    #layers-row {
+        align-items: start;
+
+        > label {
+            line-height: 1.5rem;
+        }
+
+        > .modal-link {
+            justify-self: start;
+            line-height: 1.5rem;
+        }
+    }
+
+    .layer-list {
+        display: grid;
+
+        &:empty {
+            display: none;
+        }
+
+        .__layer {
+            display: flex;
+            align-items: center;
+            gap: 0.25rem;
+            padding-left: 0.5rem;
+            border-radius: var(--radius-sm);
+
+            &.--selected {
+                background-color: var(--row-hover);
+            }
+        }
+
+        .__name {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            height: 1.5rem;
+            padding: 0;
+            border: none;
+            background: none;
+            color: var(--text-muted);
+            font: inherit;
+            text-align: left;
+            cursor: pointer;
+
+            &:hover {
+                color: var(--text-primary);
+            }
+
+            > span {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+        }
+
+        .--selected .__name {
+            color: var(--text-primary);
+        }
+
+        .--hidden .__name {
+            opacity: 0.4;
+        }
+
+        .__swatch {
+            flex: none;
+            width: 1.5rem;
+            height: 0.5rem;
+            border-radius: var(--radius-sm);
+        }
     }
 
     .activity-count-row {
@@ -839,12 +913,32 @@ body {
     }
 }
 
+.modal .property-table.--pick {
+    .__row {
+        grid-template-columns: 1fr auto;
+    }
+
+    button.__row {
+        width: 100%;
+        border-width: 0 0 1px;
+        background: none;
+        font-family: var(--font-ui);
+        text-align: left;
+        cursor: pointer;
+
+        &:hover {
+            color: var(--text-primary);
+        }
+    }
+}
+
 .modal .help-modal-header {
     display: flex;
     flex-direction: column;
 
     .help-tab-bar {
         display: flex;
+        flex-wrap: wrap;
         margin-top: 0.5rem;
     }
 

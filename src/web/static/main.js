@@ -321,6 +321,7 @@ function createModal(header, body) {
   closeBtn.addEventListener("click", () => node.close());
 
   document.body.appendChild(node);
+  return node;
 }
 
 class ExportButton {
@@ -535,7 +536,7 @@ class ActivityInspector {
     this.request = null;
 
     map.on("click", (ev) => this.inspect(ev.lngLat, ev.point));
-    options.watch(["$queryString"], () => this.clear());
+    options.watch(["$layers"], () => this.clear());
   }
 
   addLayers() {
@@ -635,18 +636,39 @@ class ActivityInspector {
       zoom: Math.ceil(this.map.getZoom()),
     });
 
+    // One lookup per layer that is shown, topmost first. Layers with the
+    // same filter and dates share a lookup.
+    const queries = new Set(
+      this.options.$layers
+        .filter((layer) => !layer.hidden)
+        .map(({ before, after, filter }) =>
+          encodeQueryString({ before, after, filter }),
+        )
+        .reverse(),
+    );
+
     let data = EMPTY_COLLECTION;
     try {
-      const res = await fetch(
-        `/api/activities/inspect?${qs}&${this.options.$queryString}`,
-        { signal: request.signal },
+      const results = await Promise.all(
+        [...queries].map(async (query) => {
+          const res = await fetch(`/api/activities/inspect?${qs}&${query}`, {
+            signal: request.signal,
+          });
+
+          if (!res.ok) {
+            throw new Error(await res.text());
+          }
+
+          return res.json();
+        }),
       );
 
-      if (!res.ok) {
-        throw new Error(await res.text());
+      // An activity can be in more than one layer
+      const features = new Map();
+      for (const feature of results.flatMap((res) => res.features)) {
+        if (!features.has(feature.id)) features.set(feature.id, feature);
       }
-
-      data = await res.json();
+      data = { type: "FeatureCollection", features: [...features.values()] };
     } catch (err) {
       if (request.signal.aborted) {
         return;
@@ -836,6 +858,7 @@ function createHelpModal() {
   const tabs = [
     { label: "Filters", content: filterHelpContent() },
     { label: "Gradients", content: gradientHelpContent() },
+    { label: "Layers", content: layerHelpContent() },
     { label: "Basemaps", content: basemapHelpContent() },
     { label: "Editors", content: editorHelpContent() },
     { label: "About", content: aboutHelpContent() },
@@ -1191,6 +1214,13 @@ const gradientPos = (value) =>
 const rgbaCss = ([r, g, b, a]) =>
   `rgb(${r} ${g} ${b} / ${(a / 255).toFixed(3)})`;
 
+// CSS gradient for a list of stops, on the same log scale as the editor
+function gradientCss(stops) {
+  const pos = (value) => `${gradientPos(value) * 100}%`;
+  const colorStops = stops.map((s) => `${rgbaCss(s.color)} ${pos(s.value)}`);
+  return `linear-gradient(to right, transparent ${pos(stops[0].value)}, ${colorStops.join(", ")})`;
+}
+
 class GradientEditor {
   constructor(container, onChange) {
     const { div, input, button, label } = createElement;
@@ -1362,14 +1392,7 @@ class GradientEditor {
 
   render() {
     this.stops.sort((a, b) => a.value - b.value);
-    const pos = (value) => `${gradientPos(value) * 100}%`;
-    const colorStops = this.stops.map(
-      (s) => `${rgbaCss(s.color)} ${pos(s.value)}`,
-    );
-    this.bar.style.setProperty(
-      "--gradient",
-      `linear-gradient(to right, transparent ${pos(this.stops[0].value)}, ${colorStops.join(", ")})`,
-    );
+    this.bar.style.setProperty("--gradient", gradientCss(this.stops));
 
     if (this.handles?.length !== this.stops.length) {
       this.handles = this.stops.map(() =>
@@ -1400,4 +1423,471 @@ class GradientEditor {
       this.removeButton.disabled = this.stops.length <= 1;
     }
   }
+}
+
+// Heatmap layers. Each has its own dates, filter, and gradient, and is drawn
+// as its own raster layer. The first one is at the bottom of the map.
+const MAX_LAYERS = 8;
+
+const newLayer = (props = {}) => ({
+  before: null,
+  after: null,
+  filter: null,
+  color: null,
+  gradient: null,
+  hidden: false,
+  ...props,
+});
+
+// Read layers from URL hash parameters. The first layer uses the plain keys
+// (`filter`, `color`, ...) that a single heatmap has always used. Layer N
+// uses the same keys with N appended, eg: `filter2`. `layers` is how many
+// there are, and `layer` is the selected one.
+function layersFromParams(params, presets) {
+  const date = (value) => (/^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null);
+
+  const numbered = Object.keys(params)
+    .map((key) => /^(?:before|after|filter|color|gradient|hide)([2-9])$/.exec(key))
+    .map((match) => (match ? +match[1] : 1));
+  const count = clamp(
+    Math.max(parseInt(params.layers, 10) || 1, ...numbered),
+    1,
+    MAX_LAYERS,
+  );
+
+  const layers = [];
+  for (let n = 1; n <= count; n++) {
+    const get = (key) => params[n === 1 ? key : key + n];
+    const stops = parseGradient(get("gradient"));
+
+    layers.push(
+      newLayer({
+        before: date(get("before")),
+        after: date(get("after")),
+        filter: get("filter") || null,
+        color: !stops && Object.hasOwn(presets, get("color")) ? get("color") : null,
+        gradient: stops
+          ? formatGradient(stops.toSorted((a, b) => a.value - b.value))
+          : null,
+        // One layer has no control to show it again
+        hidden: count > 1 && get("hide") === "1",
+      }),
+    );
+  }
+
+  const selected = clamp((parseInt(params.layer, 10) || 1) - 1, 0, count - 1);
+  return { layers, selected };
+}
+
+// The reverse of `layersFromParams`: `[key, value]` entries for each layer.
+// One layer gives the same keys a single heatmap always has.
+function layersToParams(layers, selected) {
+  const entries = layers.map((layer, i) => {
+    const key = (name) => (i === 0 ? name : name + (i + 1));
+    return [
+      [key("before"), layer.before],
+      [key("after"), layer.after],
+      [key("filter"), layer.filter],
+      [key("color"), layer.color],
+      [key("gradient"), layer.gradient],
+      [key("hide"), layer.hidden ? "1" : null],
+    ];
+  });
+
+  return {
+    first: Object.fromEntries(entries[0]),
+    rest: [
+      ["layers", layers.length > 1 ? layers.length : null],
+      ["layer", selected > 0 ? selected + 1 : null],
+      ...entries.slice(1).flat(),
+    ],
+  };
+}
+
+// The color most of a gradient's low visit counts are drawn in
+function gradientKeyColor(stops) {
+  const low = (parseGradient(stops) ?? [])
+    .toSorted((a, b) => a.value - b.value)
+    .slice(0, 2);
+  return [0, 1, 2].map(
+    (ch) => low.reduce((sum, s) => sum + s.color[ch], 0) / (low.length || 1),
+  );
+}
+
+// Pick the preset for a new layer: the one for `theme` that looks least like
+// the gradients already in use.
+function pickPreset(presetList, theme, usedStops) {
+  const used = usedStops.map(gradientKeyColor);
+  const candidates = presetList.filter((p) => p.theme === theme);
+
+  let best = null;
+  let bestDistance = -1;
+  for (const preset of candidates.length > 0 ? candidates : presetList) {
+    const color = gradientKeyColor(preset.stops);
+    const distance = Math.min(
+      ...used.map((other) => Math.hypot(...color.map((c, i) => c - other[i]))),
+    );
+    if (distance > bestDistance) {
+      best = preset;
+      bestDistance = distance;
+    }
+  }
+  return best?.name ?? null;
+}
+
+// A name for a layer, from what it shows
+function layerName({ filter, before, after }) {
+  const parsed = filter ? parseFilterRows(filter) : null;
+  const [row] = parsed?.rows.length === 1 ? parsed.rows : [];
+
+  const what =
+    row?.op === "=" || row?.op === "in" ? row.value : filter?.trim() || null;
+  const when =
+    after && before
+      ? `${after} to ${before}`
+      : after
+        ? `from ${after}`
+        : before
+          ? `until ${before}`
+          : null;
+
+  return [what, when].filter(Boolean).join(", ") || "All activities";
+}
+
+// Filter expressions as a list of conditions, for the filter builder. The
+// builder covers part of the filter language (see src/filter.rs): conditions
+// joined by only `&&` or only `||`, with no parentheses or negation.
+
+const FILTER_WORD = /^[\p{Alphabetic}\p{N}_]$/u;
+const FILTER_SPACE = /^\p{White_Space}$/u;
+const FILTER_NUMERIC = /^\p{N}$/u;
+const FILTER_NUMBER = /^-?\d+(\.\d+)?$/;
+const FILTER_BARE_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+const FILTER_COMPARISONS = ["<=", ">=", "!=", "=", "<", ">"];
+
+// Reads the same tokens as the server's parser, and throws on anything the
+// server would reject or the builder can't show.
+class FilterReader {
+  constructor(text) {
+    this.chars = Array.from(text);
+    this.pos = 0;
+  }
+
+  get done() {
+    this.skipSpace();
+    return this.pos >= this.chars.length;
+  }
+
+  skipSpace() {
+    while (FILTER_SPACE.test(this.chars[this.pos] ?? "")) this.pos++;
+  }
+
+  consume(str) {
+    this.skipSpace();
+    if (this.chars.slice(this.pos, this.pos + str.length).join("") !== str) {
+      return false;
+    }
+    this.pos += str.length;
+    return true;
+  }
+
+  expect(str) {
+    if (!this.consume(str)) throw new Error(`expected ${str}`);
+  }
+
+  takeWhile(test) {
+    const start = this.pos;
+    while (this.pos < this.chars.length && test(this.chars[this.pos])) {
+      this.pos++;
+    }
+    return this.chars.slice(start, this.pos).join("");
+  }
+
+  string() {
+    this.skipSpace();
+    const delim = this.chars[this.pos++];
+    if (delim !== '"' && delim !== "'") throw new Error("expected string");
+    const text = this.takeWhile((ch) => ch !== delim);
+    if (this.pos++ >= this.chars.length) throw new Error("unterminated string");
+    return text;
+  }
+
+  value() {
+    this.skipSpace();
+    const ch = this.chars[this.pos];
+    if (ch == null) throw new Error("expected value");
+
+    if (ch === '"' || ch === "'") {
+      return { kind: "string", text: this.string() };
+    }
+
+    if (FILTER_NUMERIC.test(ch) || ch === "-") {
+      const text = this.takeWhile(
+        (ch) => FILTER_NUMERIC.test(ch) || ch === "." || ch === "-",
+      );
+      if (!FILTER_NUMBER.test(text)) throw new Error("unsupported number");
+      return { kind: "number", text };
+    }
+
+    const text = this.takeWhile((ch) => FILTER_WORD.test(ch));
+    if (!text) throw new Error("expected value");
+    return text === "true" || text === "false"
+      ? { kind: "bool", text }
+      : { kind: "string", text };
+  }
+
+  key() {
+    const { kind, text } = this.value();
+    if (kind !== "string" || !text) throw new Error("expected key");
+    return text;
+  }
+
+  list() {
+    this.expect("[");
+    const items = [];
+    while (this.pos < this.chars.length && this.chars[this.pos] !== "]") {
+      items.push(this.value());
+      if (!this.consume(",")) break;
+    }
+    this.expect("]");
+    if (items.length === 0) throw new Error("empty list");
+    return items;
+  }
+
+  condition() {
+    if (this.consume("!")) {
+      this.expect("(");
+      this.expect("has?");
+      const key = this.key();
+      this.expect(")");
+      return { key, op: "!has", value: "", kind: "string" };
+    }
+
+    if (this.consume("has?")) {
+      return { key: this.key(), op: "has", value: "", kind: "string" };
+    }
+
+    const key = this.key();
+
+    if (this.consume("in")) {
+      const items = this.list();
+      return { key, op: "in", value: formatFilterList(items), kind: "string" };
+    }
+
+    if (this.consume("like")) {
+      const value = this.string();
+      if (!value) throw new Error("empty pattern");
+      return { key, op: "like", value, kind: "string" };
+    }
+
+    const op = FILTER_COMPARISONS.find((op) => this.consume(op));
+    if (!op) throw new Error("unknown operator");
+
+    const { kind, text } = this.value();
+    if (!text) throw new Error("empty value");
+    return { key, op, value: text, kind };
+  }
+}
+
+// `{ join, rows }` for a filter expression, or null if the builder can't
+// show it. A row is `{ key, op, value, kind }`. `value` is the text the
+// builder shows: the plain value, or for `in` the list between the brackets
+// as it's written in a filter.
+function parseFilterRows(text) {
+  try {
+    const reader = new FilterReader(text ?? "");
+    const rows = [];
+    let join = null;
+
+    while (!reader.done) {
+      if (rows.length > 0) {
+        const op = ["&&", "||"].find((op) => reader.consume(op));
+        if (!op || (join && join !== op)) return null;
+        join = op;
+      }
+      rows.push(reader.condition());
+    }
+
+    return { join: join ?? "&&", rows };
+  } catch (_err) {
+    return null;
+  }
+}
+
+// Strings in a filter have no escapes, so one holding both kinds of quote
+// can't be written. Returns null for those.
+function quoteFilterString(text) {
+  if (!text.includes('"')) return `"${text}"`;
+  if (!text.includes("'")) return `'${text}'`;
+  return null;
+}
+
+function formatFilterValue({ kind, text }) {
+  if (kind === "number" && FILTER_NUMBER.test(text)) return text;
+  if (kind === "bool" && (text === "true" || text === "false")) return text;
+
+  // A bare `true` or `12` would be read back as a boolean or a number
+  const bare =
+    FILTER_BARE_WORD.test(text) && text !== "true" && text !== "false";
+  return bare ? text : quoteFilterString(text);
+}
+
+function formatFilterList(items) {
+  const values = items.map(formatFilterValue);
+  return values.includes(null) ? null : values.join(", ");
+}
+
+// One condition as filter text, or null while the row is incomplete
+function formatFilterRow({ key, op, value, kind }) {
+  if (!key) return null;
+  const keyText = formatFilterValue({ kind: "string", text: key });
+  if (keyText == null) return null;
+
+  switch (op) {
+    case "has":
+      return `has? ${keyText}`;
+    case "!has":
+      return `!(has? ${keyText})`;
+    case "in": {
+      let list = null;
+      try {
+        const reader = new FilterReader(`[${value}]`);
+        list = formatFilterList(reader.list());
+        if (!reader.done) return null;
+      } catch (_err) {
+        return null;
+      }
+      return list && `${keyText} in [${list}]`;
+    }
+    case "like": {
+      const pattern = value ? quoteFilterString(value) : null;
+      return pattern && `${keyText} like ${pattern}`;
+    }
+    default: {
+      if (!FILTER_COMPARISONS.includes(op) || !value) return null;
+      const valueText = formatFilterValue({ kind, text: value });
+      return valueText && `${keyText} ${op} ${valueText}`;
+    }
+  }
+}
+
+function formatFilterRows({ join, rows }) {
+  return rows
+    .map(formatFilterRow)
+    .filter((row) => row != null)
+    .join(` ${join} `);
+}
+
+// Most common values of a property (see `/api/property-values`), or null
+function fetchPropertyValues(key) {
+  return fetch(`/api/property-values?${encodeQueryString({ key })}`)
+    .then((res) => (res.ok ? res.json() : null))
+    .catch(() => null);
+}
+
+const TRASH_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.5 8.5h7l.5-8.5" /></svg>`;
+
+function iconButton(title, svg, click) {
+  const btn = createElement.button({
+    type: "button",
+    class: "icon-button",
+    title,
+    "aria-label": title,
+    click,
+  });
+  btn.innerHTML = svg;
+  return btn;
+}
+
+// List the activity types to start a new layer from. `onAdd` gets the filter
+// for the new layer, or null for one with no filter.
+async function createAddLayerModal(onAdd) {
+  const { div, button } = createElement;
+  const key = "activity_type";
+
+  const [types, total] = await Promise.all([
+    key in globalThis.ACTIVITY_PROPERTIES ? fetchPropertyValues(key) : null,
+    fetch("/api/activity-count")
+      .then((res) => (res.ok ? res.text() : null))
+      .catch(() => null),
+  ]);
+
+  const values = (types?.values ?? []).filter(
+    ({ value }) => typeof value === "string" && value,
+  );
+  if (values.length === 0) return onAdd(null);
+
+  const fmt = new Intl.NumberFormat();
+  const row = (name, count, filter) =>
+    button(
+      {
+        type: "button",
+        class: "__row",
+        click: () => {
+          modal.close();
+          onAdd(filter);
+        },
+      },
+      [name, div({ class: "__count" }, count == null ? "" : fmt.format(count))],
+    );
+
+  const modal = createModal(
+    "Add Layer",
+    div({ class: "property-table --pick" }, [
+      div({ class: "__header __row" }, [
+        div({}, "Activity type"),
+        div({}, "Activities"),
+      ]),
+      div({ class: "__body" }, [
+        row(div({}, "All activities"), total, null),
+        ...values.map(({ value, count }) =>
+          row(
+            div({ class: "__prop", title: value }, value),
+            count,
+            formatFilterRow({ key, op: "=", value, kind: "string" }),
+          ),
+        ),
+        types.truncated
+          ? div({ class: "__row" }, "Only the most common types are listed.")
+          : null,
+      ]),
+    ]),
+  );
+}
+
+function layerHelpContent() {
+  return unsafeHTML`<div class="help-content">
+    <p>
+      A layer is one heatmap, with its own dates, filter, and gradient.
+      Several layers can be shown at once, for example cycling in one gradient
+      and walking in another.
+    </p>
+
+    <p>
+      <code>Add layer</code> lists the activity types that have been imported.
+      Pick one to add a layer showing only that type, in a gradient that
+      isn't in use yet. <code>All activities</code> adds a layer with no
+      filter. There can be up to ${MAX_LAYERS} layers.
+    </p>
+
+    <p>
+      Once there's more than one layer they're listed in the settings panel,
+      in the order they're drawn: the first in the list is on top. Click a
+      layer to select it. The date, filter, and gradient settings then show
+      and change that layer. The eye button hides or shows a layer, and the
+      trash button removes the selected one.
+    </p>
+
+    <p>
+      The activity count, the tile URL, ${globalThis.RENDER_ENABLED ? "the image export, " : ""}and
+      the editor links are for the selected layer only.
+      ${globalThis.INSPECT_ENABLED ? "Clicking the map lists activities from every layer that is shown." : ""}
+    </p>
+
+    <p>
+      Layers are part of the page address, so a bookmark or a shared link
+      brings them back.
+    </p>
+  </div>`;
 }
