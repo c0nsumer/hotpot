@@ -652,6 +652,8 @@ body {
     left: 0;
     width: 100vw;
     height: 100vh;
+    /* <dialog> has a default border in the text color */
+    border: none;
     background-color: rgba(0, 0, 0, 0.6);
     z-index: 9999;
     display: flex;
