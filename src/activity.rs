@@ -429,7 +429,9 @@ fn parse_tcx<R: Read>(reader: &mut BufReader<R>) -> Result<Option<RawActivity>> 
         .first()
         .and_then(|lap| lap.tracks.first())
         .and_then(|track| track.trackpoints.first())
-        .map(|pt| OffsetDateTime::from_unix_timestamp(pt.time.timestamp()).unwrap());
+        .map(|pt| OffsetDateTime::from_unix_timestamp(pt.time.timestamp()))
+        .transpose()
+        .context("TCX start time out of range")?;
 
     let mut track_points = vec![];
     let mut lines = vec![];
@@ -1044,6 +1046,41 @@ mod tests {
             .unwrap();
         assert!(rows > 0);
         assert_eq!(short, 0, "{short} of {rows} rows have < 2 points");
+    }
+
+    fn tcx_with_time(time: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+<Activities><Activity Sport="Biking"><Id>2020-01-01T00:00:00Z</Id>
+<Lap StartTime="2020-01-01T00:00:00Z"><TotalTimeSeconds>1</TotalTimeSeconds>
+<DistanceMeters>1</DistanceMeters><Calories>1</Calories><Intensity>Active</Intensity>
+<TriggerMethod>Manual</TriggerMethod><Track>
+<Trackpoint><Time>{time}</Time><Position><LatitudeDegrees>52.52</LatitudeDegrees>
+<LongitudeDegrees>13.40</LongitudeDegrees></Position></Trackpoint>
+<Trackpoint><Time>{time}</Time><Position><LatitudeDegrees>52.53</LatitudeDegrees>
+<LongitudeDegrees>13.41</LongitudeDegrees></Position></Trackpoint>
+</Track></Lap></Activity></Activities></TrainingCenterDatabase>"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn test_tcx_out_of_range_timestamp_is_an_error() {
+        let read_tcx = |time| {
+            read(
+                std::io::Cursor::new(tcx_with_time(time)),
+                MediaType::Tcx,
+                Compression::None,
+            )
+        };
+
+        let activity = read_tcx("2020-01-01T00:00:00Z").unwrap().unwrap();
+        assert_eq!(activity.start_time.unwrap().year(), 2020);
+
+        // In UTC these land in year 10000 and later.
+        assert!(read_tcx("9999-12-31T23:59:59-23:00").is_err());
+        assert!(read_tcx("+20000-01-01T00:00:00Z").is_err());
     }
 
     #[test]
