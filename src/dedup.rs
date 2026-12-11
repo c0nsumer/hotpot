@@ -8,6 +8,22 @@
 use geo_types::MultiLineString;
 use sha2::{Digest, Sha256};
 
+/// How an activity was found to be a duplicate of another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchKind {
+    /// The same [`content_hash`].
+    Content,
+}
+
+impl MatchKind {
+    /// As stored in `duplicate_activities.kind`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MatchKind::Content => "content",
+        }
+    }
+}
+
 /// Version of the scheme, stored in front of every hash. Hashes of different
 /// versions never compare equal, so a change to the scheme can't cause false
 /// matches. It only means older rows aren't matched until they're re-imported.

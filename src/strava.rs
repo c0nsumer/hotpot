@@ -14,7 +14,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::activity;
-use crate::activity::RawActivity;
+use crate::activity::{RawActivity, Upserted};
 use crate::db::Database;
 use crate::external::unwrap_response;
 use crate::track_stats::METERS_PER_SEC_TO_KMH;
@@ -466,7 +466,7 @@ async fn receive_webhook(
         return (StatusCode::NO_CONTENT, "skipped");
     }
 
-    if let Err(e) = activity::upsert(
+    let upserted = activity::upsert_unique(
         &mut db.connection().unwrap(),
         &format!("strava:{}", activity.id),
         RawActivity {
@@ -476,9 +476,21 @@ async fn receive_webhook(
             properties,
         },
         &db_config,
-    ) {
-        tracing::error!("error writing activity: {}", e);
-        return (StatusCode::INTERNAL_SERVER_ERROR, "error writing activity");
+    );
+
+    match upserted {
+        Err(e) => {
+            tracing::error!("error writing activity: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "error writing activity");
+        }
+        Ok(Upserted::Duplicate { of, .. }) => {
+            tracing::info!(
+                "Skipping Strava activity {}, duplicate of {of}",
+                activity.id
+            );
+            return (StatusCode::OK, "duplicate");
+        }
+        Ok(_) => {}
     }
 
     tracing::info!("Imported Strava activity {} via webhook", activity.id);

@@ -534,3 +534,84 @@ fn test_keep_virtual_activities() {
     build_subcommand(&db_path, "import", &[&virtual_dir]).success();
     assert_eq!(get_activity_count(&db_path), 5);
 }
+
+#[test]
+fn test_import_skips_duplicate_content() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    // The same three files under other names, and in another directory.
+    let data = temp_dir.path().join("data");
+    fs::create_dir_all(data.join("copies")).unwrap();
+    for name in ["sample.fit", "sample.gpx", "sample.tcx"] {
+        let source = Path::new(TEST_DATA_DIR).join("activities").join(name);
+        fs::copy(&source, data.join(name)).unwrap();
+        fs::copy(&source, data.join("copies").join(format!("renamed-{name}"))).unwrap();
+    }
+    let data = data.to_str().unwrap();
+
+    let import = || {
+        let assert = build_subcommand(&db_path, "import", &[data]).success();
+        let output = assert.get_output();
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+
+        // Drop the color codes the log lines are full of.
+        let mut plain = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                chars.by_ref().find(|c| *c == 'm');
+            } else {
+                plain.push(c);
+            }
+        }
+        plain
+    };
+
+    let output = import();
+    assert!(output.contains("imported=3"), "{output}");
+    assert!(output.contains("duplicates=3"), "{output}");
+    assert!(output.contains("failed=0"), "{output}");
+    assert!(output.contains("activities --duplicates"), "{output}");
+    assert_eq!(get_activity_count(&db_path), 3);
+
+    // Which copy is kept doesn't depend on the order the files were read in:
+    // it's the one whose path sorts first.
+    let assert = build_subcommand(&db_path, "activities", &["--duplicates"]).success();
+    let listing = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    let lines: Vec<serde_json::Value> = listing
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{listing}");
+    for line in &lines {
+        let skipped = line["file_name"].as_str().unwrap();
+        let kept = line["duplicate_of"].as_str().unwrap();
+        assert!(skipped.contains("/data/sample."), "{skipped}");
+        assert!(kept.contains("/data/copies/renamed-sample."), "{kept}");
+        assert_eq!(
+            skipped.rsplit('.').next().unwrap(),
+            kept.rsplit('.').next().unwrap()
+        );
+    }
+
+    let assert = build_subcommand(&db_path, "activities", &["--duplicates", "--count"]);
+    let count = String::from_utf8_lossy(&assert.success().get_output().stdout).into_owned();
+    assert_eq!(count.trim(), "3");
+
+    // Later runs skip all six, and change nothing.
+    for _ in 0..3 {
+        let output = import();
+        assert!(output.contains("imported=0"), "{output}");
+        assert!(output.contains("duplicates=0"), "{output}");
+        assert_eq!(get_activity_count(&db_path), 3);
+    }
+
+    // `--reset` forgets the duplicates along with the activities.
+    build_subcommand(&db_path, "import", &[data, "--reset"]).success();
+    let assert = build_subcommand(&db_path, "activities", &["--duplicates", "--count"]);
+    let count = String::from_utf8_lossy(&assert.success().get_output().stdout).into_owned();
+    assert_eq!(count.trim(), "3");
+    assert_eq!(get_activity_count(&db_path), 3);
+}

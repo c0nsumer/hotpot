@@ -40,6 +40,18 @@ CREATE TABLE IF NOT EXISTS activity_tiles (
 CREATE INDEX IF NOT EXISTS activity_tiles_activity_id ON activity_tiles (activity_id);
 CREATE INDEX IF NOT EXISTS activity_tiles_zxy_coords ON activity_tiles (z, x, y, coords);
 
+-- Keys of activities which were not stored, because the same activity was
+-- already stored under the key `duplicate_of`. `kind` is how the two were
+-- matched (see `dedup::MatchKind`).
+CREATE TABLE IF NOT EXISTS duplicate_activities (
+      file         TEXT NOT NULL PRIMARY KEY
+    , duplicate_of TEXT NOT NULL
+    , kind         TEXT NOT NULL DEFAULT 'content'
+    , created_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS duplicate_activities_duplicate_of ON duplicate_activities (duplicate_of);
+
 CREATE TABLE IF NOT EXISTS strava_tokens (
       athlete_id    INTEGER PRIMARY KEY
     , access_token  TEXT    NOT NULL
@@ -200,7 +212,12 @@ impl Database {
 
     pub fn reset_activities(&self) -> Result<()> {
         let conn = self.connection()?;
-        conn.execute_batch("DELETE FROM activities; DELETE FROM activity_tiles; VACUUM;")?;
+        conn.execute_batch(
+            "DELETE FROM activities; \
+             DELETE FROM activity_tiles; \
+             DELETE FROM duplicate_activities; \
+             VACUUM;",
+        )?;
         tracing::info!("database reset");
 
         Ok(())
@@ -445,6 +462,21 @@ pub struct ActivityInfo {
     tile_count: usize,
 }
 
+/// A key which was not imported, and the activity it's a copy of.
+#[derive(Debug, serde::Serialize)]
+pub struct DuplicateInfo {
+    pub file_name: String,
+    pub duplicate_of: String,
+    /// How the two were matched: `content` for the same content hash.
+    pub kind: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
+    /// Title and start time of the activity which was kept.
+    pub title: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub start_time: Option<OffsetDateTime>,
+}
+
 impl Database {
     pub fn activity_count(&self, filter: &ActivityFilter) -> Result<usize, anyhow::Error> {
         let mut params = vec![];
@@ -501,6 +533,31 @@ impl Database {
             });
         }
 
+        Ok(info)
+    }
+
+    /// Every key which was skipped as a duplicate, oldest first.
+    pub fn duplicate_info(&self) -> Result<Vec<DuplicateInfo>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.file, d.duplicate_of, d.kind, d.created_at, a.title, a.start_time \
+             FROM duplicate_activities d \
+             LEFT JOIN activities a ON (a.file = d.duplicate_of) \
+             ORDER BY d.created_at, d.file",
+        )?;
+
+        let info = stmt
+            .query_map([], |row| {
+                Ok(DuplicateInfo {
+                    file_name: row.get(0)?,
+                    duplicate_of: row.get(1)?,
+                    kind: row.get(2)?,
+                    created_at: row.get(3)?,
+                    title: row.get(4)?,
+                    start_time: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(info)
     }
 

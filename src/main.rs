@@ -71,6 +71,14 @@ struct ActivitiesCmdArgs {
     /// Print count of matching activities rather than printing them out
     #[arg(short = 'c', long = "count", default_value = "false")]
     print_count: bool,
+
+    /// List what was skipped at import as a duplicate, rather than activities
+    ///
+    /// One JSON object per line: the name which was skipped, and the name,
+    /// title, and start time of the identical activity which was kept.
+    /// Filters do not apply.
+    #[arg(long, default_value = "false")]
+    duplicates: bool,
 }
 
 #[derive(Args)]
@@ -413,8 +421,22 @@ fn command_activity_info(global: GlobalOpts, args: ActivitiesCmdArgs) -> Result<
         after,
         filter,
         print_count,
+        duplicates,
     } = args;
     let db = global.database_ro()?;
+
+    if duplicates {
+        let info = db.duplicate_info()?;
+        if print_count {
+            println!("{}", info.len());
+        } else {
+            for dup in info {
+                println!("{}", serde_json::to_string(&dup)?);
+            }
+        }
+        return Ok(());
+    }
+
     let filter = ActivityFilter::new(before, after, filter);
 
     if print_count {
@@ -466,7 +488,8 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         keep_virtual,
         activity_type,
     };
-    activity::import_path(&path, &db, &config, &prop_source, &options)
+    activity::import_path(&path, &db, &config, &prop_source, &options)?;
+    Ok(())
 }
 
 fn command_render_tile(global: GlobalOpts, args: TileCmdArgs) -> Result<()> {

@@ -243,6 +243,33 @@ to the database:
 - Garmin Connect API integration
 - Strava webhook
 
+### Duplicates
+
+Each activity is stored under a name: the file's path, `upload:<file name>`,
+`strava:<id>`, etc. Importing a name which is already stored replaces it or
+skips it, so every source is safe to run again.
+
+Hotpot also notices the same activity under another name (a copy at another
+path, a renamed file, the same file from two sources). At import, the
+activity's points are rounded to 6 decimal places and hashed. If an activity
+with the same hash is already stored, the new one is not imported, and is
+counted under `duplicates` in the import summary. To see what was skipped, and
+which activity each one matched:
+
+```bash
+hotpot activities --duplicates
+```
+
+This only catches copies with the same points. The same ride exported by two
+programs (eg: the original FIT file and a GPX made from it) usually differs
+slightly at every point, and is stored twice.
+
+Activities imported by a version of Hotpot without this have no hash, and can't
+be given one, since the original points aren't kept. To deduplicate an existing
+database, import everything again with `hotpot import --reset path/to/activities/`.
+`--reset` removes all activities first, including those from uploads and API
+sources.
+
 ### Command line
 
 To add new activities to the database with the CLI, use the `import` command:

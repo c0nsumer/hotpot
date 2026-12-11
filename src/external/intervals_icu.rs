@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::{Date, OffsetDateTime};
 
-use crate::activity::{self, RawActivity};
+use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
 use crate::external::{check_status, unwrap_response};
@@ -223,7 +223,7 @@ impl IntervalsIcuClient {
                     added += 1;
                 }
                 Ok(false) => {
-                    // skipped (e.g. virtual)
+                    // skipped (e.g. virtual, or a duplicate)
                 }
                 Err(e) => {
                     tracing::error!("failed to ingest intervals.icu activity {}: {}", id, e);
@@ -289,12 +289,17 @@ async fn ingest_activity(
     };
 
     let mut conn = db.connection()?;
-    activity::upsert(
+    let upserted = activity::upsert_unique(
         &mut conn,
         &format!("intervals_icu:{activity_id}"),
         raw,
         db_config,
     )?;
+
+    if let Upserted::Duplicate { of, .. } = upserted {
+        tracing::info!("skipping intervals.icu activity {activity_id}, duplicate of {of}");
+        return Ok(false);
+    }
 
     Ok(true)
 }

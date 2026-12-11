@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use time::{Date, OffsetDateTime};
 use zip::ZipArchive;
 
-use crate::activity::{self, RawActivity};
+use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
 use crate::external::{check_status, unwrap_response};
@@ -219,9 +219,12 @@ impl GarminClient {
         for meta in filter_new_activities(activities, &known) {
             let id = meta.activity_id;
             match self.ingest(db, db_config, meta).await {
-                Ok(()) => {
+                Ok(true) => {
                     tracing::info!("imported Garmin activity {}", id);
                     added += 1;
+                }
+                Ok(false) => {
+                    // skipped (a duplicate)
                 }
                 Err(e) => {
                     tracing::error!("failed to ingest Garmin activity {}: {}", id, e);
@@ -237,7 +240,7 @@ impl GarminClient {
         db: &Database,
         db_config: &db::Config,
         meta: GarminActivity,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (filename, bytes) = self.download_file(meta.activity_id).await?;
         let (media_type, comp) = activity::get_file_type(&filename)
             .ok_or_else(|| anyhow!("unrecognized file type: {filename}"))?;
@@ -255,14 +258,22 @@ impl GarminClient {
         };
 
         let mut conn = db.connection()?;
-        activity::upsert(
+        let upserted = activity::upsert_unique(
             &mut conn,
             &format!("garmin:{}", meta.activity_id),
             raw,
             db_config,
         )?;
 
-        Ok(())
+        if let Upserted::Duplicate { of, .. } = upserted {
+            tracing::info!(
+                "skipping Garmin activity {}, duplicate of {of}",
+                meta.activity_id
+            );
+            return Ok(false);
+        }
+
+        Ok(true)
     }
 }
 
