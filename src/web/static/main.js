@@ -804,6 +804,7 @@ function createHelpModal() {
     { label: "Filters", content: filterHelpContent() },
     { label: "Gradients", content: gradientHelpContent() },
     { label: "Basemaps", content: basemapHelpContent() },
+    { label: "About", content: aboutHelpContent() },
   ];
 
   const panels = tabs.map(({ content }) =>
@@ -987,6 +988,31 @@ function basemapHelpContent() {
       with a different gradient.
     </p>
   </div>`;
+}
+
+function aboutHelpContent() {
+  const content = unsafeHTML`<div class="help-content">
+    <p>hotpot <span class="__version"></span></p>
+
+    <p>
+      This is an in-development fork of
+      <a href="https://github.com/erik/hotpot">erik/hotpot</a>, maintained by
+      Steve Vigneau (<a href="https://nuxx.net/">nuxx.net</a>). It has changes
+      that are not in the original, and some of them are unfinished.
+    </p>
+
+    <p>
+      hotpot was written by Erik Price. Both the original and this fork are
+      free software under the
+      <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU General Public
+      License, version 3</a>. The source for this fork is at
+      <a href="https://github.com/c0nsumer/hotpot">c0nsumer/hotpot</a>.
+    </p>
+  </div>`;
+
+  content.querySelector(".__version").textContent =
+    globalThis.HOTPOT_VERSION ?? "";
+  return content;
 }
 
 const GRADIENT_MAX = 255;

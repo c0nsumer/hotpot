@@ -231,12 +231,14 @@ async fn index(State(AppState { config, db, .. }): State<AppState>) -> impl Into
             globalThis.INSPECT_ENABLED = {};
             globalThis.ACTIVITY_PROPERTIES = {};
             globalThis.GRADIENT_PRESETS = {};
+            globalThis.HOTPOT_VERSION = {};
         ",
             config.routes.upload,
             config.routes.render,
             config.routes.inspect,
             properties,
             gradient_presets,
+            serde_json::Value::from(env!("VERSION_STRING")),
         )
         .as_str(),
     );
