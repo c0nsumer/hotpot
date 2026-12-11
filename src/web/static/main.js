@@ -1007,6 +1007,12 @@ function basemapHelpContent() {
     </p>
 
     <p>
+      To keep a custom basemap, give it a name and save it. Saved basemaps are
+      listed with the built-in ones, and are stored in this browser only. Links
+      still include the full tile URL, so they work for anyone.
+    </p>
+
+    <p>
       <a href="https://leaflet-extras.github.io/leaflet-providers/preview/">Leaflet-providers</a>
       has a large list of (mostly) freely available tile layers, although some
       may require an API key.
@@ -1020,6 +1026,68 @@ function basemapHelpContent() {
       with a different gradient.
     </p>
   </div>`;
+}
+
+// User-defined raster basemaps ({ name, url }), kept in localStorage.
+class SavedBasemaps {
+  static STORAGE_KEY = "basemaps";
+
+  constructor() {
+    this.items = [];
+    try {
+      const stored = window.localStorage.getItem(SavedBasemaps.STORAGE_KEY);
+      this.items = JSON.parse(stored ?? "[]")
+        .filter(
+          (it) => typeof it?.name === "string" && typeof it?.url === "string",
+        )
+        .map(({ name, url }) => ({ name, url }));
+    } catch (err) {
+      console.error("Failed to load saved basemaps", err);
+    }
+  }
+
+  get(name) {
+    return this.items.find((it) => it.name === name);
+  }
+
+  findByUrl(url) {
+    return this.items.find((it) => it.url === url);
+  }
+
+  // Returns an error message, or null if `basemap` can be saved. `replacing`
+  // is the name of the entry being edited, if any.
+  validate({ name, url }, replacing = null) {
+    if (!name) return "Enter a name to save this basemap.";
+    if (!["{z}", "{x}", "{y}"].every((part) => url.includes(part))) {
+      return "The URL needs {z}, {x}, and {y} placeholders.";
+    }
+    if (name !== replacing && this.get(name)) {
+      return `A basemap named "${name}" already exists.`;
+    }
+    return null;
+  }
+
+  save(basemap, replacing = null) {
+    const index = this.items.findIndex((it) => it.name === replacing);
+    index === -1 ? this.items.push(basemap) : (this.items[index] = basemap);
+    this._store();
+  }
+
+  remove(name) {
+    this.items = this.items.filter((it) => it.name !== name);
+    this._store();
+  }
+
+  _store() {
+    try {
+      window.localStorage.setItem(
+        SavedBasemaps.STORAGE_KEY,
+        JSON.stringify(this.items),
+      );
+    } catch (err) {
+      console.error("Failed to store saved basemaps", err);
+    }
+  }
 }
 
 const GRADIENT_MAX = 255;

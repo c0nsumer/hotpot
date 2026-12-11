@@ -414,6 +414,34 @@ body {
         font-variant-numeric: tabular-nums;
         color: var(--text-muted);
     }
+
+    .basemap-save-row {
+        display: flex;
+        align-items: center;
+        gap: 0.25rem;
+
+        .icon-button {
+            flex: none;
+
+            &:disabled {
+                opacity: 0.4;
+                pointer-events: none;
+            }
+        }
+    }
+
+    .basemap-status {
+        font-size: var(--text-xs);
+        color: var(--text-muted);
+
+        &:empty {
+            display: none;
+        }
+
+        &.--error {
+            color: var(--error);
+        }
+    }
 }
 
 .icon-button {
