@@ -80,12 +80,14 @@ impl Config {
         if self.routes.tiles {
             tracing::info!("/ (web ui)");
             tracing::info!("/tile/{{z}}/{{x}}/{{y}} (tile rendering)");
+            tracing::info!("/api/property-values (property values for the web ui)");
 
             router = router
                 .route("/", get(index))
                 .route("/static/{*path}", get(static_file))
                 .route("/tile/{z}/{x}/{y}", get(render_tile))
-                .route("/api/activity-count", get(get_activity_count));
+                .route("/api/activity-count", get(get_activity_count))
+                .route("/api/property-values", get(get_property_values));
         }
 
         let mut strava_routes = Router::new();
@@ -369,6 +371,39 @@ async fn get_activity_count(
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Most distinct values `/api/property-values` returns for a property.
+const MAX_PROPERTY_VALUES: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct PropertyValuesQueryParams {
+    key: String,
+}
+
+async fn get_property_values(
+    State(AppState { db, .. }): State<AppState>,
+    Query(params): Query<PropertyValuesQueryParams>,
+    Query(filter): Query<FilterParams>,
+) -> impl IntoResponse {
+    blocking_response(move || {
+        match db
+            .property_values(&params.key, &filter.into(), MAX_PROPERTY_VALUES)
+            .and_then(|values| Ok(serde_json::to_vec(&values)?))
+        {
+            Ok(body) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response(),
+            Err(err) => {
+                tracing::error!("failed to list property values: {:?}", err);
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    })
+    .await
 }
 
 async fn get_activities_inspect(
@@ -969,5 +1004,131 @@ mod tests {
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_property_values() {
+        let db = Database::memory().expect("db create");
+        let conn = db.connection().expect("db connection");
+        let insert = |n: usize, start: &str, kind: &str| {
+            for i in 0..n {
+                conn.execute(
+                    "INSERT INTO activities (file, start_time, properties) \
+                     VALUES (?, ?, jsonb(?))",
+                    rusqlite::params![
+                        format!("{kind}-{start}-{i}"),
+                        start,
+                        serde_json::json!({ "activity_type": kind }).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+        };
+        insert(2, "2021-06-01T00:00:00Z", "cycling");
+        insert(3, "2022-06-01T00:00:00Z", "walking");
+        insert(2, "2022-06-01T00:00:00Z", "cycling");
+        for i in 0..MAX_PROPERTY_VALUES + 5 {
+            conn.execute(
+                "INSERT INTO activities (file, properties) VALUES (?, jsonb(?))",
+                rusqlite::params![
+                    format!("many-{i}"),
+                    serde_json::json!({ "many": format!("v{i}") }).to_string()
+                ],
+            )
+            .unwrap();
+        }
+
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: false,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(db)
+        .unwrap();
+
+        let get = |query: &'static str| {
+            let router = router.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .uri(format!("/api/property-values?{query}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).ok(),
+                )
+            }
+        };
+
+        let (status, body) = get("key=activity_type").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.unwrap(),
+            serde_json::json!({
+                "values": [
+                    { "value": "cycling", "count": 4 },
+                    { "value": "walking", "count": 3 },
+                ],
+                "truncated": false,
+            })
+        );
+
+        // The same date and filter params as the tile endpoints.
+        let (status, body) = get("key=activity_type&after=2022-01-01").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.unwrap()["values"],
+            serde_json::json!([
+                { "value": "walking", "count": 3 },
+                { "value": "cycling", "count": 2 },
+            ])
+        );
+
+        let (status, body) = get("key=activity_type&filter=activity_type%20%3D%20walking").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.unwrap()["values"],
+            serde_json::json!([{ "value": "walking", "count": 3 }])
+        );
+
+        let (status, body) = get("key=many").await;
+        let body = body.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["values"].as_array().unwrap().len(),
+            MAX_PROPERTY_VALUES
+        );
+        assert_eq!(body["truncated"], true);
+
+        let (status, body) = get("key=missing").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.unwrap(),
+            serde_json::json!({ "values": [], "truncated": false })
+        );
+
+        // The key is a bound parameter, so SQL in it matches nothing.
+        let (status, body) = get("key=x%27%20OR%20%271%27%3D%271").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["values"], serde_json::json!([]));
+
+        let (status, _) = get("").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = get("key=activity_type&filter=%28").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

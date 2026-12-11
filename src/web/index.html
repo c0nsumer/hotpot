@@ -44,6 +44,12 @@
                     <form class="settings" autocomplete="off">
                         <fieldset>
 
+                            <div class="form-row" id="layers-row">
+                                <label>Layers</label>
+                                <div class="layer-list" id="layer-list"></div>
+                                <span class="modal-link" id="add-layer">Add layer</span>
+                            </div>
+
                             <div class="form-row">
                                 <label for="after">Start Date</label>
                                 <input key="after" type="date" name="after" id="after" />
@@ -59,8 +65,11 @@
                                 <textarea x-debounce key="filter" name="filter" id="filter"
                                     placeholder='e.g. elevation_gain > 1000'></textarea>
                                 <div class="activity-count-row">
-                                    <span><span id="activity-count">• • •</span> activities</span>
-                                    <span class="modal-link" id="property-modal-link">Properties</span>
+                                    <span><span class="activity-count" id="activity-count">• • •</span> activities</span>
+                                    <div class="activity-links">
+                                        <span class="modal-link" id="filter-modal-link">Builder</span>
+                                        <span class="modal-link" id="property-modal-link">Properties</span>
+                                    </div>
                                 </div>
                             </div>
                         </fieldset>
@@ -191,8 +200,11 @@
             const params = {};
             for (const part of parts) {
                 const [key, value] = part.split('=');
-                if (key !== "map" && value) {
+                if (key === "map" || !value) continue;
+                try {
                     params[key] = decodeURIComponent(value);
+                } catch {
+                    // Not valid percent-encoding, so leave it out
                 }
             }
             return params;
@@ -205,7 +217,11 @@
                 .split("&")
                 .filter(p => p.startsWith("map="));
 
-            parts.push(...entries.map(([k, v]) => `${k}=${encodeURIComponent(v)}`));
+            parts.push(
+                ...entries
+                    .filter(([_k, v]) => v != null && v !== "")
+                    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`),
+            );
             window.history.replaceState(null, "", "#" + parts.join("&"));
         }
 
@@ -235,6 +251,9 @@
             saveBasemap: document.getElementById("save-basemap"),
             deleteBasemap: document.getElementById("delete-basemap"),
             properties: document.getElementById("property-modal-link"),
+            filterBuilder: document.getElementById("filter-modal-link"),
+            layerList: document.getElementById("layer-list"),
+            addLayer: document.getElementById("add-layer"),
             help: document.getElementById("help-modal-link"),
             settingsToggle: document.getElementById("settings-toggle"),
             settingsBody: document.getElementById("settings-body"),
@@ -261,29 +280,43 @@
             [...nodes.basemapSelect.options].find((o) => o.value === basemap)
                 ?.parentElement.dataset.theme;
 
-        const { color: hashColor, gradient: hashGradient, ...hashParams } = getUrlHashParameters();
-        const hashStops = parseGradient(hashGradient);
+        const hashParams = getUrlHashParameters();
 
+        // What a layer draws, with the theme's gradient filled in for a
+        // layer that has none of its own
+        function resolveLayer(layer, basemap) {
+            const { before, after, filter, gradient } = layer;
+            const color =
+                layer.color ??
+                (gradient
+                    ? null
+                    : themeDefaults[basemapTheme(basemap) ?? "dark"].color);
+            const queryString = encodeQueryString({ before, after, filter, color, gradient });
+
+            return {
+                ...layer,
+                color,
+                stops: gradient ?? presets[color],
+                queryString,
+                tileUrl: "/tile/{z}/{x}/{y}{ratio}?" + queryString,
+            };
+        }
+
+        // The settings form shows and edits the selected layer. `$color`,
+        // `$stops`, `$queryString`, and `$tileUrl` are that layer's.
         const options = livewire({
-            before: null,
-            after: null,
-            size: "512",
-            basemap: null,
-            filter: null,
-            rasterUrl: null,
-            ...hashParams,
-            color: !hashStops && presets[hashColor] ? hashColor : null,
-            gradient: hashStops
-                ? formatGradient(hashStops.toSorted((a, b) => a.value - b.value))
-                : null,
+            size: ["256", "512"].includes(hashParams.size) ? hashParams.size : "512",
+            basemap: hashParams.basemap ?? null,
+            rasterUrl: hashParams.rasterUrl ?? null,
+            ...layersFromParams(hashParams, presets),
 
             $basemap: ({ basemap }) =>
                 basemap ?? themeDefaults[currentTheme()].basemap,
-            $color: ({ color, gradient, $basemap }) =>
-                color ??
-                (gradient
-                    ? null
-                    : themeDefaults[basemapTheme($basemap) ?? "dark"].color),
+            $layers: ({ layers, $basemap }) =>
+                layers.map((layer) => resolveLayer(layer, $basemap)),
+            $layer: ({ $layers, selected }) =>
+                $layers[Math.min(selected, $layers.length - 1)],
+            $color: ({ $layer }) => $layer.color,
 
             $rasterUrl: ({ $basemap, rasterUrl }) =>
                 $basemap === "raster" && rasterUrl
@@ -325,11 +358,9 @@
                         return `https://basemaps.cartocdn.com/gl/${$basemap}-gl-style/style.json`;
                 }
             },
-            $stops: ({ $color, gradient }) => gradient ?? presets[$color],
-            $queryString: ({ before, after, filter, $color, gradient }) =>
-                encodeQueryString({ before, after, filter, color: $color, gradient }),
-            $tileUrl: ({ $queryString }) =>
-                "/tile/{z}/{x}/{y}{ratio}?" + $queryString,
+            $stops: ({ $layer }) => $layer.stops,
+            $queryString: ({ $layer }) => $layer.queryString,
+            $tileUrl: ({ $layer }) => $layer.tileUrl,
         })
             .watch(["$basemap"], ({ $basemap }) => {
                 // A raster basemap may be a saved one, which has its own
@@ -339,10 +370,8 @@
                 nodes.rasterUrl.style.display = display;
                 nodes.basemapNameRow.style.display = display;
             })
-            .watch(["$styleUrl", "$tileUrl", "size"], ({ $styleUrl }) => {
-                map.setStyle($styleUrl);
-                map.once("styledata", () => updateMapTileSource());
-            })
+            .watch(["$styleUrl"], ({ $styleUrl }) => map.setStyle($styleUrl))
+            .watch(["$layers", "size"], () => updateMapLayers())
             .watch(["$queryString"], async ({ $queryString }) => {
                 const { div } = createElement;
                 const { count, warnings } = await fetch(
@@ -356,7 +385,11 @@
                             : { count: null, warnings: text },
                     );
 
-                if (count != null) nodes.activityCount.innerText = count;
+                if (count != null) {
+                    document
+                        .querySelectorAll(".activity-count")
+                        .forEach((el) => (el.innerText = count));
+                }
 
                 warnings != null
                     ? nodes.warnings.replaceChildren(div({}, warnings))
@@ -365,18 +398,169 @@
             .watch(["$tileUrl"], ({ $tileUrl }) => {
                 nodes.tileUrl.innerText = `${$tileUrl}`;
             })
-            .watch(["$color", "gradient", "size"], () => updateIdLink())
-            .watch((state) => {
-                const params = Object.entries(state)
-                    .filter(([k, v]) => !k.startsWith("$") && v != null);
-                setUrlHashParameters(params);
+            .watch(["$layer", "size"], () => updateIdLink())
+            .watch(["$layers", "selected"], () => renderLayerList())
+            .watch(["layers", "selected"], ({ $layer }) => {
+                // Show the selected layer in the form
+                for (const key of layerInputKeys) {
+                    const el = layerInput(key);
+                    if (el.value !== ($layer[key] ?? "")) el.value = $layer[key] ?? "";
+                }
+            })
+            .watch(({ size, basemap, rasterUrl, layers, selected }) => {
+                const { first, rest } = layersToParams(layers, selected);
+                setUrlHashParameters([
+                    ["before", first.before],
+                    ["after", first.after],
+                    ["size", size],
+                    ["basemap", basemap],
+                    ["filter", first.filter],
+                    ["rasterUrl", rasterUrl],
+                    ["color", first.color],
+                    ["gradient", first.gradient],
+                    ["hide", first.hide],
+                    ...rest,
+                ]);
             });
+
+        const layerInputKeys = ["after", "before", "filter"];
+        const layerInput = (key) => document.getElementById(key);
+
+        function updateLayer(props) {
+            options.layers = options.layers.map((layer, i) =>
+                i === options.selected ? { ...layer, ...props } : layer,
+            );
+        }
+
+        // Typing in the filter box is applied after a delay. Apply it now,
+        // before the form moves on to another layer.
+        let layerInputPending = false;
+        function commitLayerInputs() {
+            if (!layerInputPending) return;
+            layerInputPending = false;
+            updateLayer(
+                Object.fromEntries(
+                    layerInputKeys.map((key) => [key, layerInput(key).value || null]),
+                ),
+            );
+        }
+
+        function selectLayer(index) {
+            commitLayerInputs();
+            options.selected = index;
+        }
+
+        function addLayer(filter) {
+            if (options.layers.length >= MAX_LAYERS) return;
+            commitLayerInputs();
+
+            const theme = basemapTheme(options.$basemap) ?? "dark";
+            const used = options.$layers.map((layer) => layer.stops);
+            const color = pickPreset(presetList, theme, used);
+
+            options.layers = [...options.layers, newLayer({ filter, color })];
+            options.selected = options.layers.length - 1;
+        }
+
+        function removeSelectedLayer() {
+            const index = options.selected;
+            const layers = options.layers.filter((_layer, i) => i !== index);
+            if (layers.length === 0) return;
+            // One layer has no control to show it again
+            if (layers.length === 1) layers[0] = { ...layers[0], hidden: false };
+
+            options.selected = Math.max(0, index - 1);
+            options.layers = layers;
+        }
+
+        function toggleLayer(index) {
+            options.layers = options.layers.map((layer, i) =>
+                i === index ? { ...layer, hidden: !layer.hidden } : layer,
+            );
+        }
+
+        const eyeIcon = (hidden) =>
+            `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8c1.6-2.8 3.8-4.2 6.5-4.2s4.9 1.4 6.5 4.2c-1.6 2.8-3.8 4.2-6.5 4.2S3.1 10.8 1.5 8z" /><circle cx="8" cy="8" r="1.9" />${hidden ? '<path d="M3 13L13 3" />' : ""}</svg>`;
+
+        // The list only appears once there's a second layer. It reads top
+        // down, the way the layers are stacked on the map.
+        function renderLayerList() {
+            const { div, button, span } = createElement;
+            const { $layers: layers, selected } = options;
+            const focused = document.activeElement?.dataset.layerControl;
+
+            nodes.addLayer.style.display = layers.length < MAX_LAYERS ? "" : "none";
+            nodes.layerList.replaceChildren(
+                ...(layers.length > 1 ? layers : [])
+                    .map((layer, i) => {
+                        const stops = parseGradient(layer.stops);
+                        const name = layerName(layer);
+                        const classes = [
+                            "__layer",
+                            i === selected ? "--selected" : "",
+                            layer.hidden ? "--hidden" : "",
+                        ];
+
+                        const nameButton = button(
+                            {
+                                type: "button",
+                                class: "__name",
+                                title: layer.filter ?? name,
+                                "aria-pressed": i === selected,
+                                "data-layer-control": `name-${i}`,
+                                click: () => selectLayer(i),
+                            },
+                            [
+                                div({
+                                    class: "__swatch",
+                                    style: { background: stops?.length ? gradientCss(stops) : "none" },
+                                }),
+                                span({}, name),
+                            ],
+                        );
+
+                        const toggle = iconButton(
+                            layer.hidden ? "Show layer" : "Hide layer",
+                            eyeIcon(layer.hidden),
+                            () => toggleLayer(i),
+                        );
+                        toggle.dataset.layerControl = `toggle-${i}`;
+
+                        return div({ class: classes.join(" ").trim() }, [
+                            nameButton,
+                            i === selected
+                                ? iconButton("Remove layer", TRASH_ICON, () => removeSelectedLayer())
+                                : null,
+                            toggle,
+                        ]);
+                    })
+                    .reverse(),
+            );
+
+            if (focused) {
+                nodes.layerList
+                    .querySelector(`[data-layer-control="${focused}"]`)
+                    ?.focus();
+            }
+        }
+
+        nodes.addLayer.addEventListener("click", () => createAddLayerModal(addLayer));
+        nodes.filterBuilder.addEventListener("click", () => {
+            commitLayerInputs();
+            createFilterModal(
+                options.$layer.filter ?? "",
+                globalThis.ACTIVITY_PROPERTIES,
+                (filter) => updateLayer({ filter: filter || null }),
+            );
+        });
 
         const gradientEditor = new GradientEditor(
             document.getElementById("gradient-editor"),
             (gradient) => {
-                options.color = null;
-                options.gradient = gradient;
+                // A delayed change from before another layer was selected
+                // arrives as that layer's own gradient
+                if (gradient === options.$stops) return;
+                updateLayer({ color: null, gradient });
             },
         );
 
@@ -532,7 +716,7 @@
             ].join("/");
             // iD publishes this URL in the imagery_used tag of each
             // changeset, so leave out the filter and dates.
-            const { $color: color, gradient } = options;
+            const { color, gradient } = options.$layer;
             const tiles = externalTileUrl("{z}", encodeQueryString({ color, gradient }));
             nodes.openId.href =
                 `https://www.openstreetmap.org/edit?editor=id#map=${position}` +
@@ -585,8 +769,10 @@
 
         nodes.presetSelect.addEventListener("change", () => {
             const option = nodes.presetSelect.selectedOptions[0];
-            options.color = option.value;
-            options.gradient = null;
+            updateLayer({ color: option.value, gradient: null });
+
+            // With several layers, one gradient doesn't decide the basemap
+            if (options.layers.length > 1) return;
 
             const theme = option.parentElement.dataset.theme;
             const current = nodes.basemapSelect.selectedOptions[0];
@@ -625,7 +811,12 @@
         // Wire up form to reactive data stuff
         document.querySelectorAll("#map-overlay [key]").forEach((el) => {
             const key = el.getAttribute("key");
-            const handler = (ev) => (options[key] = el.value);
+            const handler = layerInputKeys.includes(key)
+                ? (ev) => commitLayerInputs()
+                : (ev) => (options[key] = el.value);
+            if (layerInputKeys.includes(key)) {
+                el.addEventListener("input", () => (layerInputPending = true));
+            }
             el.addEventListener(
                 "input",
                 el.hasAttribute("x-debounce") ? debounce(handler) : handler,
@@ -638,28 +829,56 @@
         nodes.basemapName.value = savedName ?? "";
         updateBasemapStatus();
 
-        function updateMapTileSource() {
-            if (typeof map.getSource("hotpot") !== "undefined") {
-                map.removeLayer("hotpot");
-                map.removeSource("hotpot");
+        // What each heatmap source on the map was last made from
+        const heatmapSources = new Map();
+
+        // Make the map's heatmap layers match `options.$layers`: one raster
+        // layer each, named `hotpot-0` and up from the bottom.
+        function updateHeatmapLayers() {
+            const layers = options.$layers;
+
+            // From the top down, so the layer to insert below already exists
+            for (let i = MAX_LAYERS - 1; i >= 0; i--) {
+                const id = `hotpot-${i}`;
+                const layer = layers[i];
+                const made = layer ? `${options.size} ${layer.tileUrl}` : null;
+
+                if (map.getSource(id) && heatmapSources.get(id) !== made) {
+                    map.removeLayer(id);
+                    map.removeSource(id);
+                }
+                if (!layer) continue;
+
+                if (!map.getSource(id)) {
+                    const above = [`hotpot-${i + 1}`, "selection"].find((id) =>
+                        map.getLayer(id),
+                    );
+                    map.addSource(id, {
+                        type: "raster",
+                        tiles: [layer.tileUrl],
+                        tileSize: +options.size,
+                        minzoom: 0,
+                        maxzoom: globalThis.MAX_ZOOM,
+                    }).addLayer({ id, type: "raster", source: id }, above);
+                    heatmapSources.set(id, made);
+                }
+
+                map.setLayoutProperty(id, "visibility", layer.hidden ? "none" : "visible");
             }
-
-            map.addSource("hotpot", {
-                type: "raster",
-                tiles: [options.$tileUrl],
-                tileSize: +options.size,
-                minzoom: 0,
-                maxzoom: globalThis.MAX_ZOOM,
-            }).addLayer({
-                id: "hotpot",
-                type: "raster",
-                source: "hotpot",
-            });
-
-            inspector?.addLayers();
         }
 
-        map.on("load", () => updateMapTileSource());
+        function updateMapLayers() {
+            try {
+                updateHeatmapLayers();
+                if (inspector && !map.getSource("selection")) inspector.addLayers();
+            } catch {
+                // The style is still loading and can't be changed yet.
+                // "styledata" calls this again when it's ready.
+            }
+        }
+
+        // Changing the basemap drops these layers along with the old style
+        map.on("styledata", () => updateMapLayers());
         map.addControl(new maplibregl.NavigationControl());
 
         globalThis.UPLOADS_ENABLED &&
