@@ -240,12 +240,18 @@ pub fn track_key(file_key: &str, index: usize) -> String {
 /// Choices made for one run of `hotpot import`.
 #[derive(Debug, Default, Clone)]
 pub struct ImportOptions {
+    /// Import virtual and indoor activities, tagged with the property
+    /// `virtual: true`, rather than skipping them.
+    pub keep_virtual: bool,
     /// Activity type to give every activity imported in this run.
     pub activity_type: Option<String>,
 }
 
 /// Read every activity in a file. See [`Activities`].
-pub fn read_all<R>(rdr: R, kind: MediaType, comp: Compression) -> Activities
+///
+/// If `keep_virtual` is set, virtual activities are yielded with the
+/// property `virtual: true`. If not, they're skipped.
+pub fn read_all<R>(rdr: R, kind: MediaType, comp: Compression, keep_virtual: bool) -> Activities
 where
     R: Read + Send + 'static,
 {
@@ -255,23 +261,25 @@ where
     });
 
     match kind {
-        MediaType::Gpx => Box::new(GpxTracks::new(reader)),
-        MediaType::Fit => Box::new(std::iter::once_with(move || parse_fit(&mut reader))),
+        MediaType::Gpx => Box::new(GpxTracks::new(reader).keep_virtual(keep_virtual)),
+        MediaType::Fit => Box::new(std::iter::once_with(move || {
+            parse_fit(&mut reader, keep_virtual)
+        })),
         MediaType::Tcx => Box::new(std::iter::once_with(move || parse_tcx(&mut reader))),
     }
 }
 
 /// Read the first activity in a file, for sources where a file is known to be
-/// a single activity.
+/// a single activity. Virtual activities are skipped.
 pub fn read<R>(rdr: R, kind: MediaType, comp: Compression) -> Result<Option<RawActivity>>
 where
     R: Read + Send + 'static,
 {
-    read_all(rdr, kind, comp).next().unwrap_or(Ok(None))
+    read_all(rdr, kind, comp, false).next().unwrap_or(Ok(None))
 }
 
 /// Read every activity in the file at `p`. Unsupported file types have none.
-pub fn read_file(p: &Path) -> Result<Activities> {
+pub fn read_file(p: &Path, keep_virtual: bool) -> Result<Activities> {
     let Some(file_name) = p.file_name().and_then(|f| f.to_str()) else {
         return Err(anyhow!("no file name"));
     };
@@ -282,7 +290,7 @@ pub fn read_file(p: &Path) -> Result<Activities> {
     };
 
     let file = File::open(p)?;
-    Ok(read_all(file, media_type, comp))
+    Ok(read_all(file, media_type, comp, keep_virtual))
 }
 
 // Not an exhaustive list, but the most obvious of the FIT "sub_sports" which it
@@ -294,7 +302,7 @@ const FIT_VIRTUAL_SPORTS: [&str; 4] = [
     "indoor_running",
 ];
 
-fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
+fn parse_fit<R: Read>(reader: &mut R, keep_virtual: bool) -> Result<Option<RawActivity>> {
     const SCALE_FACTOR: f64 = (1u64 << 32) as f64 / 360.0;
 
     let mut fit_stream = FitStreamProcessor::new();
@@ -338,7 +346,10 @@ fn parse_fit<R: Read>(reader: &mut R) -> Result<Option<RawActivity>> {
                             if let fitparser::Value::String(ty) = f.value()
                                 && FIT_VIRTUAL_SPORTS.contains(&ty.as_str())
                             {
-                                return Ok(None);
+                                if !keep_virtual {
+                                    return Ok(None);
+                                }
+                                properties.insert(activity_type::VIRTUAL.to_owned(), true.into());
                             }
 
                             // Together with `sport`, this is what the
@@ -778,7 +789,7 @@ pub fn import_path(
                 }
             })
             .try_for_each_with(tx, |tx, (path, file_key)| {
-                let activities = match read_file(&path) {
+                let activities = match read_file(&path, options.keep_virtual) {
                     Ok(activities) => activities,
                     Err(err) => {
                         tracing::error!(?path, ?err, "failed to read activity");
@@ -951,7 +962,8 @@ mod tests {
         gz.write_all(&std::fs::read(MULTI_TRACK).unwrap()).unwrap();
         let bytes = std::io::Cursor::new(gz.finish().unwrap());
 
-        let activities: Vec<_> = read_all(bytes, MediaType::Gpx, Compression::Gzip).collect();
+        let activities: Vec<_> =
+            read_all(bytes, MediaType::Gpx, Compression::Gzip, false).collect();
         assert_eq!(activities.len(), 5, "one item per <trk>");
 
         let readable = activities.iter().filter(|a| matches!(a, Ok(Some(_))));
@@ -1268,6 +1280,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_keep_virtual() {
+        let (_dir, db) = file_db();
+        let keep = ImportOptions {
+            keep_virtual: true,
+            ..ImportOptions::default()
+        };
+
+        // Without the flag they're skipped, as ever.
+        import(&db, &fixture("virtual"));
+        assert!(stored_properties(&db).is_empty());
+
+        // Nothing was stored for them, so a later run with the flag isn't
+        // told they're already imported, and picks them up.
+        import_with(&db, &fixture("virtual"), &keep);
+        let props = stored_properties(&db);
+        assert_eq!(props.len(), 2);
+
+        let fit = &props["virtual-ride.fit"];
+        assert_eq!(fit["virtual"], true);
+        assert_eq!(fit["sub_sport"], "virtual_activity");
+        assert_eq!(fit["activity_type"], "cycling");
+        assert_eq!(fit["source_activity_type"], NULL);
+
+        let gpx = &props["virtual_ride.gpx"];
+        assert_eq!(gpx["virtual"], true);
+        assert_eq!(gpx["activity_type"], "cycling");
+        assert_eq!(gpx["source_activity_type"], "VirtualRide");
+
+        // And a run without the flag afterwards leaves them where they are.
+        import(&db, &fixture("virtual"));
+        assert_eq!(stored_properties(&db), props);
+    }
+
+    #[test]
+    fn test_keep_virtual_leaves_other_activities_untagged() {
+        let (_dir, db) = file_db();
+        let keep = ImportOptions {
+            keep_virtual: true,
+            ..ImportOptions::default()
+        };
+        import_with(&db, &fixture(""), &keep);
+
+        let props = stored_properties(&db);
+        assert_eq!(props.len(), 5);
+        let tagged = props.values().filter(|p| p["virtual"] == true).count();
+        assert_eq!(tagged, 2);
+        assert!(props.values().all(|p| p["virtual"] != false));
+
+        let count = |filter: &str| {
+            let filter = db::ActivityFilter::new(None, None, Some(filter.parse().unwrap()));
+            db.activity_count(&filter).unwrap()
+        };
+        assert_eq!(count("virtual = true"), 2);
+        assert_eq!(count("virtual != true"), 3);
+        assert_eq!(count("activity_type = cycling"), 5);
+        assert_eq!(count("activity_type = cycling && virtual != true"), 3);
+        assert_eq!(count("source_activity_type = VirtualRide"), 1);
+    }
+
+    #[test]
+    fn test_keep_virtual_in_a_multi_track_file() {
+        let path = Path::new(MULTI_TRACK).canonicalize().unwrap();
+        let keep = ImportOptions {
+            keep_virtual: true,
+            ..ImportOptions::default()
+        };
+
+        let (_dir, db) = file_db();
+        import_with(&db, &path, &keep);
+        let props = stored_properties(&db);
+        assert_eq!(props.len(), 4, "track 4 is the virtual one");
+        assert_eq!(props["multi_track.gpx#4"]["virtual"], true);
+        assert_eq!(props["multi_track.gpx#4"]["activity_type"], "cycling");
+        assert_eq!(props["multi_track.gpx#5"]["virtual"], NULL);
+
+        // A file whose first track is already stored isn't read again, so
+        // here the flag comes too late for its virtual track.
+        let (_dir, db) = file_db();
+        import(&db, &path);
+        import_with(&db, &path, &keep);
+        assert_eq!(stored_properties(&db).len(), 3);
+    }
+
     fn with_type(ty: &str) -> ImportOptions {
         ImportOptions {
             activity_type: Some(ty.to_owned()),
@@ -1324,6 +1420,28 @@ mod tests {
         // The same type as the file's: still the file's spelling that's kept.
         assert_eq!(props["sample.tcx"]["activity_type"], "cycling");
         assert_eq!(props["sample.tcx"]["source_activity_type"], "Biking");
+    }
+
+    #[test]
+    fn test_activity_type_option_with_keep_virtual() {
+        let (_dir, db) = file_db();
+        let options = ImportOptions {
+            keep_virtual: true,
+            activity_type: Some("racing".to_owned()),
+        };
+        import_with(&db, &fixture("virtual"), &options);
+
+        let props = stored_properties(&db);
+        assert_eq!(props.len(), 2);
+        for p in props.values() {
+            assert_eq!(p["activity_type"], "racing");
+            assert_eq!(p["virtual"], true);
+        }
+        assert_eq!(props["virtual-ride.fit"]["source_activity_type"], "cycling");
+        assert_eq!(
+            props["virtual_ride.gpx"]["source_activity_type"],
+            "VirtualRide"
+        );
     }
 
     #[test]

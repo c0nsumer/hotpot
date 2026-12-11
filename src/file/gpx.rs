@@ -190,6 +190,8 @@ struct Track {
 struct GpxMachine {
     state: State,
     metadata_time: Option<OffsetDateTime>,
+    /// Yield virtual activities, tagged as such, rather than skipping them.
+    keep_virtual: bool,
 
     track: Track,
     current_point: Option<TrackPoint>,
@@ -374,7 +376,10 @@ impl GpxMachine {
         if let Some(ty) = activity_type {
             // Skip virtual activities. <type> is free form, so this won't be exhaustive.
             if ty.starts_with("Virtual") || ty.starts_with("virtual") {
-                return Ok(None);
+                if !self.keep_virtual {
+                    return Ok(None);
+                }
+                properties.insert(activity_type::VIRTUAL.to_owned(), true.into());
             }
 
             properties.insert(
@@ -481,12 +486,20 @@ impl<R: BufRead> GpxTracks<R> {
             machine: GpxMachine {
                 state: State::Root,
                 metadata_time: None,
+                keep_virtual: false,
                 track: Track::default(),
                 current_point: None,
                 finished: None,
             },
             done: false,
         }
+    }
+
+    /// Yield virtual activities with the property `virtual: true`, rather
+    /// than skipping them.
+    pub fn keep_virtual(mut self, keep: bool) -> Self {
+        self.machine.keep_virtual = keep;
+        self
     }
 
     /// Called right after the start tag of a free text element.
@@ -906,6 +919,27 @@ mod tests {
             let gpx = BASIC.replace("running", ty);
             assert!(parse(&gpx).is_none(), "{ty} should be skipped");
         }
+    }
+
+    #[test]
+    fn virtual_activities_are_tagged_when_kept() {
+        for ty in ["VirtualRide", "virtual_ride"] {
+            let gpx = BASIC.replace("running", ty);
+            let mut tracks: Vec<_> = GpxTracks::new(gpx.as_bytes()).keep_virtual(true).collect();
+            assert_eq!(tracks.len(), 1);
+
+            let activity = tracks.remove(0).unwrap().expect("kept");
+            assert_eq!(activity.properties["virtual"], true);
+            // Still the file's spelling: it's normalized when stored.
+            assert_eq!(string_prop(&activity, "activity_type"), Some(ty));
+        }
+
+        // Others aren't tagged.
+        let mut tracks: Vec<_> = GpxTracks::new(BASIC.as_bytes())
+            .keep_virtual(true)
+            .collect();
+        let activity = tracks.remove(0).unwrap().unwrap();
+        assert!(!activity.properties.contains_key("virtual"));
     }
 
     #[test]

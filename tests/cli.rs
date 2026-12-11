@@ -496,3 +496,41 @@ fn test_import_activity_type_option_rejects_empty() {
     }
     assert!(!db_path.exists(), "nothing should have been imported");
 }
+
+#[test]
+fn test_keep_virtual_activities() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let virtual_dir = format!("{}/activities/virtual/", TEST_DATA_DIR);
+
+    // Skipped by default, then picked up once the flag is given.
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+    assert_eq!(get_activity_count(&db_path), 3);
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR, "--keep-virtual"]).success();
+    assert_eq!(get_activity_count(&db_path), 5);
+
+    let props = get_properties(&db_path);
+    assert_eq!(props["virtual-ride.fit"]["virtual"], true);
+    assert_eq!(props["virtual-ride.fit"]["activity_type"], "cycling");
+    assert_eq!(props["virtual_ride.gpx"]["virtual"], true);
+    assert_eq!(props["virtual_ride.gpx"]["activity_type"], "cycling");
+    assert_eq!(
+        props["virtual_ride.gpx"]["source_activity_type"],
+        "VirtualRide"
+    );
+    assert!(props["sample.fit"].get("virtual").is_none());
+
+    let count = |filter: &str| {
+        let assert = build_subcommand(&db_path, "activities", &["--count", "--filter", filter]);
+        let result = assert.success();
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout).into_owned();
+        stdout.trim().parse::<usize>().expect("valid count")
+    };
+    assert_eq!(count("virtual = true"), 2);
+    assert_eq!(count("virtual != true"), 3);
+
+    // They stay when a later import leaves the flag off.
+    build_subcommand(&db_path, "import", &[&virtual_dir]).success();
+    assert_eq!(get_activity_count(&db_path), 5);
+}

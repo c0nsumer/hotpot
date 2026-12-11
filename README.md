@@ -185,6 +185,7 @@ anything:
 | ---------------------- | ---------------------------------------------------------------------- |
 | `activity_type`        | What kind of activity it was, eg: `cycling`, `trail_running`, `hiking` |
 | `source_activity_type` | The source's own spelling, if `activity_type` replaced it              |
+| `virtual`              | `true` for a virtual or indoor activity                                |
 
 Each source spells activity types its own way (`Ride`, `Biking`, `cycling`), so
 hotpot stores the ones it knows under one name. For FIT files the type comes
@@ -196,6 +197,10 @@ To set the type yourself for everything in one import, use `--activity-type`:
 ```bash
 hotpot import path/to/races/ --activity-type racing
 ```
+
+Virtual and indoor activities are skipped on import. To import them anyway, use
+`import --keep-virtual`. Use the filter `virtual != true` to leave them out of
+a heatmap again.
 
 ### Privacy
 

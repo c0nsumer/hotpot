@@ -106,6 +106,13 @@ struct ImportCmdArgs {
     /// type they have.
     #[arg(long, value_name = "TYPE", value_parser = parse_activity_type)]
     activity_type: Option<String>,
+
+    /// Import virtual and indoor activities rather than skipping them.
+    ///
+    /// They get the property `virtual: true`, so a filter can select them
+    /// (`virtual = true`) or leave them out (`virtual != true`).
+    #[arg(long, default_value = "false")]
+    keep_virtual: bool,
 }
 
 fn parse_activity_type(value: &str) -> Result<String, String> {
@@ -431,6 +438,7 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         join,
         trim,
         activity_type,
+        keep_virtual,
     } = args;
     let db = global.database()?;
     let mut config = db.load_config()?;
@@ -454,7 +462,10 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         .canonicalize()
         .map_err(|err| anyhow!("{:?} {}", path, err))?;
 
-    let options = ImportOptions { activity_type };
+    let options = ImportOptions {
+        keep_virtual,
+        activity_type,
+    };
     activity::import_path(&path, &db, &config, &prop_source, &options)
 }
 
