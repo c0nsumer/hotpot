@@ -66,7 +66,10 @@
                                     placeholder='e.g. elevation_gain > 1000'></textarea>
                                 <div class="activity-count-row">
                                     <span><span class="activity-count" id="activity-count">• • •</span> activities</span>
-                                    <span class="modal-link" id="property-modal-link">Properties</span>
+                                    <div class="activity-links">
+                                        <span class="modal-link" id="filter-modal-link">Builder</span>
+                                        <span class="modal-link" id="property-modal-link">Properties</span>
+                                    </div>
                                 </div>
                             </div>
                         </fieldset>
@@ -248,6 +251,7 @@
             saveBasemap: document.getElementById("save-basemap"),
             deleteBasemap: document.getElementById("delete-basemap"),
             properties: document.getElementById("property-modal-link"),
+            filterBuilder: document.getElementById("filter-modal-link"),
             layerList: document.getElementById("layer-list"),
             addLayer: document.getElementById("add-layer"),
             help: document.getElementById("help-modal-link"),
@@ -541,6 +545,15 @@
         }
 
         nodes.addLayer.addEventListener("click", () => createAddLayerModal(addLayer));
+        nodes.filterBuilder.addEventListener("click", () => {
+            commitLayerInputs();
+            createFilterModal(
+                options.$layer.filter ?? "",
+                globalThis.ACTIVITY_PROPERTIES,
+                (filter) => updateLayer({ filter: filter || null }),
+            );
+        });
+
         const gradientEditor = new GradientEditor(
             document.getElementById("gradient-editor"),
             (gradient) => {

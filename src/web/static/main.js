@@ -907,6 +907,13 @@ function filterHelpContent() {
       activity.
     </p>
 
+    <p>
+      <code>Builder</code>, under the filter box, writes the filter from a
+      list of conditions. It can't show a filter that uses parentheses or
+      negation, or that mixes <code>&amp;&amp;</code> and <code>||</code>.
+      Edit those in the filter box.
+    </p>
+
     <div class="__heading">Filter Syntax</div>
     <ul>
       <li>
@@ -1779,6 +1786,15 @@ function formatFilterRows({ join, rows }) {
     .join(` ${join} `);
 }
 
+// What a value typed into the builder is: a number or boolean if it reads
+// as one and the property has such values, otherwise a string.
+function filterValueKind(text, types = []) {
+  const allows = (type) => types.length === 0 || types.includes(type);
+  if (FILTER_NUMBER.test(text) && allows("number")) return "number";
+  if ((text === "true" || text === "false") && allows("bool")) return "bool";
+  return "string";
+}
+
 // Most common values of a property (see `/api/property-values`), or null
 function fetchPropertyValues(key) {
   return fetch(`/api/property-values?${encodeQueryString({ key })}`)
@@ -1798,6 +1814,187 @@ function iconButton(title, svg, click) {
   });
   btn.innerHTML = svg;
   return btn;
+}
+
+let filterBuilderId = 0;
+
+// Edit `text` as a list of conditions. `onChange` gets the new filter text
+// after each edit.
+function createFilterModal(text, properties, onChange) {
+  const { div, p, span, label, select, option, input, datalist } =
+    createElement;
+
+  const model = parseFilterRows(text);
+  if (model == null) {
+    return createModal(
+      "Filter Builder",
+      div(
+        { class: "help-content" },
+        p(
+          {},
+          "This filter can't be shown as a list of conditions. Edit it in the filter box.",
+        ),
+      ),
+    );
+  }
+
+  const emptyRow = () => ({ key: "", op: "=", value: "", kind: "string" });
+  if (model.rows.length === 0) model.rows.push(emptyRow());
+
+  const operators = [
+    ["=", "is"],
+    ["!=", "is not"],
+    ["<", "<"],
+    ["<=", "<="],
+    [">", ">"],
+    [">=", ">="],
+    ["in", "is one of"],
+    ["like", "is like"],
+    ["has", "is set"],
+    ["!has", "is not set"],
+  ];
+  const placeholders = { in: 'a, "b c"', like: "Morning%" };
+
+  const knownValues = new Map();
+  const fetchValues = (key) => {
+    if (!knownValues.has(key)) knownValues.set(key, fetchPropertyValues(key));
+    return knownValues.get(key);
+  };
+
+  const apply = () => onChange(formatFilterRows(model));
+  const applyLater = debounce(apply);
+
+  const joinSelect = select({ id: "filter-join" }, [
+    option({ value: "&&" }, "All conditions"),
+    option({ value: "||" }, "Any condition"),
+  ]);
+  joinSelect.value = model.join;
+  joinSelect.addEventListener("input", () => {
+    model.join = joinSelect.value;
+    apply();
+  });
+  const joinRow = div({ class: "form-row" }, [
+    label({ for: "filter-join" }, "Match"),
+    joinSelect,
+  ]);
+
+  const rowList = div({ class: "__rows" });
+
+  function renderRow(row) {
+    const keys = Object.keys(properties).sort((a, b) => a.localeCompare(b));
+    if (row.key && !keys.includes(row.key)) keys.unshift(row.key);
+
+    const keySelect = select({ "aria-label": "Property" }, [
+      option({ value: "", disabled: "", hidden: "" }, "Property"),
+      ...keys.map((key) => option({ value: key }, key)),
+    ]);
+    keySelect.value = row.key;
+
+    const opSelect = select(
+      { "aria-label": "Comparison" },
+      operators.map(([value, text]) => option({ value }, text)),
+    );
+    opSelect.value = row.op;
+
+    const values = datalist({ id: `filter-values-${filterBuilderId++}` });
+    const valueInput = input({ "aria-label": "Value", list: values.id });
+    valueInput.value = row.value;
+
+    const types = () => properties[row.key]?.types ?? [];
+
+    const updateValueInput = () => {
+      valueInput.style.display =
+        row.op === "has" || row.op === "!has" ? "none" : "";
+      valueInput.placeholder = placeholders[row.op] ?? "";
+    };
+
+    // Offer the property's values when there are few enough to list
+    const updateValues = async () => {
+      const key = row.key;
+      values.replaceChildren();
+      if (!key || !types().some((type) => type !== "number")) return;
+
+      const known = await fetchValues(key);
+      if (row.key !== key || !known || known.truncated) return;
+      values.replaceChildren(
+        ...known.values
+          .filter(({ value }) => typeof value !== "number")
+          .map(({ value }) => option({ value: String(value) })),
+      );
+    };
+
+    keySelect.addEventListener("input", () => {
+      row.key = keySelect.value;
+      if (FILTER_COMPARISONS.includes(row.op)) {
+        row.kind = filterValueKind(row.value, types());
+      }
+      updateValues();
+      apply();
+    });
+    opSelect.addEventListener("input", () => {
+      row.op = opSelect.value;
+      if (FILTER_COMPARISONS.includes(row.op)) {
+        row.kind = filterValueKind(row.value, types());
+      }
+      updateValueInput();
+      apply();
+    });
+    valueInput.addEventListener("input", () => {
+      row.value = valueInput.value;
+      row.kind = filterValueKind(row.value, types());
+      applyLater();
+    });
+
+    updateValueInput();
+    updateValues();
+
+    return div({ class: "__row" }, [
+      keySelect,
+      opSelect,
+      valueInput,
+      iconButton("Remove condition", TRASH_ICON, () => {
+        model.rows = model.rows.filter((r) => r !== row);
+        if (model.rows.length === 0) model.rows.push(emptyRow());
+        render();
+        apply();
+      }),
+      values,
+    ]);
+  }
+
+  function render() {
+    joinRow.style.display = model.rows.length > 1 ? "" : "none";
+    rowList.replaceChildren(...model.rows.map(renderRow));
+  }
+
+  render();
+
+  return createModal(
+    "Filter Builder",
+    div({ class: "filter-builder settings" }, [
+      joinRow,
+      rowList,
+      div({ class: "activity-count-row" }, [
+        span({}, [
+          span(
+            { class: "activity-count" },
+            document.getElementById("activity-count").innerText,
+          ),
+          " activities",
+        ]),
+        span(
+          {
+            class: "modal-link",
+            click: () => {
+              model.rows.push(emptyRow());
+              render();
+            },
+          },
+          "Add condition",
+        ),
+      ]),
+    ]),
+  );
 }
 
 // List the activity types to start a new layer from. `onAdd` gets the filter
