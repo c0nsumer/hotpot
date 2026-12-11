@@ -837,6 +837,7 @@ function createHelpModal() {
     { label: "Filters", content: filterHelpContent() },
     { label: "Gradients", content: gradientHelpContent() },
     { label: "Basemaps", content: basemapHelpContent() },
+    { label: "Editors", content: editorHelpContent() },
     { label: "About", content: aboutHelpContent() },
   ];
 
@@ -1114,6 +1115,40 @@ function aboutHelpContent() {
   content.querySelector(".__version").textContent =
     globalThis.HOTPOT_VERSION ?? "";
   return content;
+}
+
+function editorHelpContent() {
+  return unsafeHTML`<div class="help-content">
+    <p>
+      The heatmap can be used as a background layer for tracing in
+      OpenStreetMap editors. <code>JOSM</code> and <code>iD</code> in the
+      settings panel open the current map view in that editor.
+    </p>
+
+    <p>
+      JOSM needs to be running on this computer with
+      <a href="https://josm.openstreetmap.de/wiki/Help/Preferences/RemoteControl">remote control</a>
+      enabled. The layer it adds uses the current filter, dates, and gradient.
+    </p>
+
+    <p>
+      iD opens on openstreetmap.org with the current gradient, but without the
+      filter and dates. iD saves the background URL in the public
+      <code>imagery_used</code> tag of every changeset, and that URL includes
+      the address of this server.
+    </p>
+
+    <p>
+      iD can load the heatmap if this page is opened over https or as
+      <code>http://localhost</code>. Browsers usually block an https page like
+      openstreetmap.org from loading images from other http addresses, and
+      some ask for permission before loading them from this computer.
+    </p>
+
+    <p>
+      For other programs, click the tile URL in the settings panel to copy it.
+    </p>
+  </div>`;
 }
 
 const GRADIENT_MAX = 255;
