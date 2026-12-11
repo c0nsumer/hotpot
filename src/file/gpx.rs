@@ -9,22 +9,22 @@
 //! `<name>`, `<desc>`, etc without escaping it (`R&R`, `I <3 this`,
 //! `<angryface>`), which isn't XML and which no XML parser can be configured
 //! to accept. So the content of those free text elements never goes through
-//! the XML parser: everything up to the closing tag is read as-is. A track
+//! the XML parser: everything up to the closing tag is read as-is (see
+//! `xml::read_free_text`). A track
 //! which still can't be read (eg: a bad coordinate) fails on its own, and the
 //! tracks after it are unaffected.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 
 use anyhow::{Context, Result, anyhow};
 use geo_types::{LineString, MultiLineString, Point};
 use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use crate::activity::RawActivity;
+use crate::file::xml::{FreeText, Pushback, parse_time, read_free_text, unescape_free_text};
 use crate::track_stats::{TrackPoint, TrackStats};
 
 /// Elements which hold only text, per the GPX schema, wherever they appear.
@@ -37,123 +37,6 @@ fn is_free_text(tag: &[u8]) -> bool {
 
 fn is_track_structure(tag: &[u8]) -> bool {
     matches!(tag, b"trk" | b"trkseg" | b"trkpt")
-}
-
-/// Longest free text element we'll read. Past this it's not a name or a
-/// description, something is wrong with the file.
-const MAX_FREE_TEXT: usize = 1 << 20;
-
-enum FreeText {
-    /// The closing tag was found; the buffer holds the raw content.
-    Closed,
-    /// Ran into (and consumed) a `<trk>`, `<trkseg>`, or `<trkpt>` tag, opening
-    /// or closing, so the element was never closed.
-    Unclosed {
-        tag_is_trk: bool,
-        closing: bool,
-    },
-    TooLong,
-    Eof,
-}
-
-/// Read the content of the free text element `name` straight from the
-/// underlying reader, up to and including its closing tag, without treating
-/// any of it as XML.
-fn read_free_text<R: BufRead>(reader: &mut R, name: &[u8], out: &mut Vec<u8>) -> Result<FreeText> {
-    out.clear();
-
-    loop {
-        let start = out.len();
-        let limit = (MAX_FREE_TEXT - start) as u64;
-        reader.by_ref().take(limit).read_until(b'>', out)?;
-
-        let chunk = &out[start..];
-        if !chunk.ends_with(b">") {
-            return Ok(match out.len() {
-                MAX_FREE_TEXT.. => FreeText::TooLong,
-                _ => FreeText::Eof,
-            });
-        }
-
-        // The chunk ends with some `<...>`, or with a `>` the user typed.
-        let Some(lt) = chunk.iter().rposition(|&b| b == b'<') else {
-            continue;
-        };
-        let tag = &chunk[lt + 1..chunk.len() - 1];
-        let (closing, tag) = match tag.strip_prefix(b"/") {
-            Some(tag) => (true, tag),
-            None => (false, tag),
-        };
-
-        if closing && tag == name {
-            out.truncate(start + lt);
-            return Ok(FreeText::Closed);
-        }
-
-        // No real name or description contains track structure, so the
-        // closing tag is missing. Stop before this swallows the track.
-        let end = tag
-            .iter()
-            .position(|b| b.is_ascii_whitespace() || *b == b'/')
-            .unwrap_or(tag.len());
-        let local = tag[..end].rsplit(|&b| b == b':').next().unwrap_or_default();
-        if is_track_structure(local) {
-            return Ok(FreeText::Unclosed {
-                tag_is_trk: local == b"trk",
-                closing,
-            });
-        }
-    }
-}
-
-/// Turn raw free text into a string, resolving the entities which are there
-/// and keeping everything else exactly as typed.
-fn unescape_free_text(raw: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
-    let text = text.trim();
-
-    let cdata = text
-        .strip_prefix("<![CDATA[")
-        .and_then(|t| t.strip_suffix("]]>"));
-    let text = match cdata {
-        Some(cdata) => cdata.trim().to_owned(),
-        None => {
-            let mut out = String::with_capacity(text.len());
-            let mut rest = text;
-            while let Some(amp) = rest.find('&') {
-                out.push_str(&rest[..amp]);
-                rest = &rest[amp + 1..];
-
-                match rest
-                    .split_once(';')
-                    .and_then(|(entity, after)| Some((resolve_entity(entity)?, after)))
-                {
-                    Some((resolved, after)) => {
-                        out.push_str(&resolved);
-                        rest = after;
-                    }
-                    // A bare `&`, or an entity we don't know (`R&B;`).
-                    None => out.push('&'),
-                }
-            }
-            out.push_str(rest);
-            out
-        }
-    };
-
-    (!text.is_empty()).then_some(text)
-}
-
-fn resolve_entity(entity: &str) -> Option<Cow<'static, str>> {
-    if let Some(number) = entity.strip_prefix('#') {
-        let code = match number.strip_prefix('x') {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => number.parse().ok()?,
-        };
-        return Some(Cow::Owned(char::from_u32(code)?.to_string()));
-    }
-
-    quick_xml::escape::resolve_xml_entity(entity).map(Cow::Borrowed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -457,14 +340,6 @@ fn parse_point(attrs: Attributes) -> Result<TrackPoint> {
     })
 }
 
-fn parse_time(bytes: &[u8]) -> Option<OffsetDateTime> {
-    let text = str::from_utf8(bytes).ok()?.trim();
-    OffsetDateTime::parse(text, &Rfc3339)
-        // Some writers leave the offset off, the spec says UTC.
-        .or_else(|_| OffsetDateTime::parse(&format!("{text}Z"), &Rfc3339))
-        .ok()
-}
-
 /// Iterator over the `<trk>` elements of a GPX file, yielding one item per
 /// track in file order:
 ///
@@ -477,7 +352,7 @@ fn parse_time(bytes: &[u8]) -> Option<OffsetDateTime> {
 /// Every `<trk>` yields exactly one item, so an item's position is the
 /// track's position in the file.
 pub struct GpxTracks<R: BufRead> {
-    xml: quick_xml::Reader<R>,
+    xml: quick_xml::Reader<Pushback<R>>,
     buf: Vec<u8>,
     text_buf: Vec<u8>,
     machine: GpxMachine,
@@ -486,11 +361,11 @@ pub struct GpxTracks<R: BufRead> {
 
 impl<R: BufRead> GpxTracks<R> {
     pub fn new(reader: R) -> Self {
-        let mut xml = quick_xml::Reader::from_reader(reader);
+        let mut xml = quick_xml::Reader::from_reader(Pushback::new(reader));
 
         // Be lenient: none of these checks are needed to find the track
-        // points, and end tags can't be checked anyway as free text is read
-        // (closing tag included) behind the XML reader's back.
+        // points, and a tag left unclosed outside of a track is no reason to
+        // lose the tracks.
         let config = xml.config_mut();
         config.allow_dangling_amp = true;
         config.allow_unmatched_ends = true;
@@ -516,23 +391,16 @@ impl<R: BufRead> GpxTracks<R> {
     fn read_free_text(&mut self, name: &[u8], tag: &[u8]) -> Result<()> {
         let machine = &mut self.machine;
 
-        match read_free_text(self.xml.get_mut(), name, &mut self.text_buf)? {
-            FreeText::Closed => machine.free_text(tag, &self.text_buf),
+        let text = &mut self.text_buf;
+        match read_free_text(self.xml.get_mut(), name, text, is_track_structure)? {
+            FreeText::Closed => machine.free_text(tag, text),
 
-            FreeText::Unclosed {
-                tag_is_trk,
-                closing,
-            } => {
+            // The tag which stopped the text is read again as XML, so a
+            // <trk> or </trk> there still ends this track.
+            FreeText::Unclosed => {
                 if machine.in_track() {
                     let tag = String::from_utf8_lossy(tag);
                     machine.fail_track(anyhow!("<{tag}> was not closed"));
-                }
-                // The tag which stopped us is gone from the input, so act on
-                // it here to keep one item per <trk>.
-                match (tag_is_trk, closing) {
-                    (true, true) => machine.close(b"trk"),
-                    (true, false) => machine.open(b"trk", Attributes::new("", 0)),
-                    (false, _) => {}
                 }
             }
 
@@ -621,7 +489,10 @@ impl<R: BufRead> Iterator for GpxTracks<R> {
 
 #[cfg(test)]
 mod tests {
+    use time::format_description::well_known::Rfc3339;
+
     use super::*;
+    use crate::file::xml::MAX_FREE_TEXT;
 
     fn parse_all(gpx: &str) -> Vec<Result<Option<RawActivity>>> {
         GpxTracks::new(gpx.as_bytes()).collect()
