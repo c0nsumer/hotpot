@@ -48,7 +48,8 @@ fn test_import_and_activities_count() {
         "activities",
         &[
             "--filter",
-            "activity_type in [ride, run]",
+            // The CSV has `ride` and `run`, stored as `cycling` and `running`.
+            "activity_type in [cycling, running]",
             "--before=2025-09-01",
         ],
     );
@@ -357,4 +358,141 @@ fn test_filter_not_equal() {
         !activities.contains("sample.fit"),
         "Should not contain fit (manufacturer=garmin)"
     );
+}
+
+/// `file name => properties` for every activity, from `hotpot activities`.
+fn get_properties(db_path: &Path) -> std::collections::HashMap<String, serde_json::Value> {
+    let assert = build_subcommand(db_path, "activities", &[]);
+    let result = assert.success();
+    let output = String::from_utf8_lossy(&result.get_output().stdout).into_owned();
+
+    output
+        .lines()
+        .map(|line| {
+            let info: serde_json::Value = serde_json::from_str(line).expect("valid JSON");
+            let file = info["file_name"].as_str().unwrap();
+            let name = file.rsplit('/').next().unwrap().to_owned();
+            (name, info["properties"].clone())
+        })
+        .collect()
+}
+
+#[test]
+fn test_import_sets_activity_type() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+
+    let props = get_properties(&db_path);
+    assert_eq!(props.len(), 3);
+    assert_eq!(props["sample.fit"]["activity_type"], "cycling");
+    assert_eq!(props["sample.fit"]["sport"], "cycling");
+    assert_eq!(props["sample.tcx"]["activity_type"], "cycling");
+    assert_eq!(props["sample.tcx"]["source_activity_type"], "Biking");
+    assert_eq!(props["sample.gpx"]["activity_type"], "cycling");
+    assert_eq!(props["sample.gpx"]["source_activity_type"], "ride");
+
+    let count = |filter: &str| {
+        let assert = build_subcommand(&db_path, "activities", &["--count", "--filter", filter]);
+        let result = assert.success();
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout).into_owned();
+        stdout.trim().parse::<usize>().expect("valid count")
+    };
+    assert_eq!(count("activity_type = cycling"), 3);
+    assert_eq!(count("activity_type in [cycling, mountain_biking]"), 3);
+    assert_eq!(count("source_activity_type = Biking"), 1);
+}
+
+#[test]
+fn test_import_activity_type_option() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    // One type for the whole run, including every track of a GPX file.
+    build_subcommand(
+        &db_path,
+        "import",
+        &[TEST_DATA_DIR, "--activity-type", "racing"],
+    )
+    .success();
+    build_subcommand(
+        &db_path,
+        "import",
+        &["tests/fixtures_multitrack/", "--activity-type", "Trail Run"],
+    )
+    .success();
+
+    let props = get_properties(&db_path);
+    assert_eq!(props.len(), 6);
+    for name in ["sample.fit", "sample.gpx", "sample.tcx"] {
+        assert_eq!(props[name]["activity_type"], "racing", "{name}");
+    }
+    for name in ["multi_track.gpx", "multi_track.gpx#2", "multi_track.gpx#5"] {
+        assert_eq!(props[name]["activity_type"], "trail_running", "{name}");
+    }
+
+    // The type found in the file is kept.
+    assert_eq!(props["sample.fit"]["source_activity_type"], "cycling");
+    assert_eq!(props["sample.tcx"]["source_activity_type"], "Biking");
+
+    // Already imported activities are skipped, with a warning saying so.
+    let rerun = build_subcommand(
+        &db_path,
+        "import",
+        &[TEST_DATA_DIR, "--activity-type", "hiking"],
+    )
+    .success();
+    let stderr = String::from_utf8_lossy(&rerun.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("skipped 3 files or tracks which were already imported"),
+        "{stderr}"
+    );
+    assert_eq!(get_properties(&db_path), props);
+}
+
+#[test]
+fn test_import_activity_type_option_loses_to_csv() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    // strava_export.csv gives every file a type.
+    build_subcommand(
+        &db_path,
+        "import",
+        &[
+            TEST_DATA_DIR,
+            "--join",
+            &format!("{}/strava_export.csv", TEST_DATA_DIR),
+            "--activity-type",
+            "racing",
+        ],
+    )
+    .success();
+
+    let assert = build_subcommand(&db_path, "activities", &[]);
+    let result = assert.success();
+    let output = String::from_utf8_lossy(&result.get_output().stdout).into_owned();
+    assert_eq!(output.matches(r#""activity_type":"cycling""#).count(), 1);
+    assert_eq!(output.matches(r#""activity_type":"running""#).count(), 1);
+    assert_eq!(output.matches(r#""activity_type":"workout""#).count(), 1);
+    assert!(!output.contains("racing"), "{output}");
+}
+
+#[test]
+fn test_import_activity_type_option_rejects_empty() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+
+    for value in ["", "  "] {
+        let assert = build_subcommand(
+            &db_path,
+            "import",
+            &[TEST_DATA_DIR, "--activity-type", value],
+        )
+        .failure();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+        assert!(stderr.contains("activity type can't be empty"), "{stderr}");
+    }
+    assert!(!db_path.exists(), "nothing should have been imported");
 }

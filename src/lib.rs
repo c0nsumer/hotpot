@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod activity_type;
 pub mod date;
 pub mod db;
 pub mod external;

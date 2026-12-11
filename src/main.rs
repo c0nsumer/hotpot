@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use clap::{Args, Parser, Subcommand};
 use time::Date;
 
-use hotpot::activity::PropertySource;
+use hotpot::activity::{ImportOptions, PropertySource};
 
 use hotpot::db::{ActivityFilter, Database};
 use hotpot::external::garmin::{GarminAuth, GarminClient};
@@ -62,7 +62,7 @@ struct ActivitiesCmdArgs {
     /// Filter activities by arbitrary metadata properties
     ///
     /// Examples:
-    ///   activity_type in [ride, "gravel ride"]
+    ///   activity_type in [cycling, gravel_cycling]
     ///   elev_gain > 1000 || distance > 200
     ///   "Total Duration" > 240 && has? heart_rate
     #[arg(short = 'f', long = "filter", verbatim_doc_comment)]
@@ -94,6 +94,25 @@ struct ImportCmdArgs {
     /// which will assign properties to each parsed activity.
     #[arg(long)]
     join: Option<PathBuf>,
+
+    /// Set the activity type of every activity imported in this run.
+    ///
+    /// This overrides the type found in the files, which is kept in the
+    /// `source_activity_type` property. A `--join` CSV row with its own
+    /// `activity_type` wins over this. Known spellings are stored under
+    /// their standard name (`Ride` as `cycling`), anything else as given.
+    ///
+    /// Activities which are already imported are skipped, and keep the
+    /// type they have.
+    #[arg(long, value_name = "TYPE", value_parser = parse_activity_type)]
+    activity_type: Option<String>,
+}
+
+fn parse_activity_type(value: &str) -> Result<String, String> {
+    match value.trim() {
+        "" => Err("activity type can't be empty".to_owned()),
+        ty => Ok(ty.to_owned()),
+    }
 }
 
 #[derive(Args)]
@@ -112,7 +131,7 @@ struct TileCmdArgs {
     /// Filter activities by arbitrary metadata properties
     ///
     /// Examples:
-    ///   activity_type in [ride, "gravel ride"]
+    ///   activity_type in [cycling, gravel_cycling]
     ///   elev_gain > 1000 || distance > 200
     ///   "Total Duration" > 240 && has? heart_rate
     #[arg(short, long, verbatim_doc_comment)]
@@ -164,7 +183,7 @@ struct RenderCmdArgs {
     /// Filter activities by arbitrary metadata properties
     ///
     /// Examples:
-    ///   activity_type in [ride, "gravel ride"]
+    ///   activity_type in [cycling, gravel_cycling]
     ///   elev_gain > 1000 || distance > 200
     ///   "Total Duration" > 240 && has? heart_rate
     #[arg(short = 'f', long = "filter", verbatim_doc_comment)]
@@ -411,6 +430,7 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         reset,
         join,
         trim,
+        activity_type,
     } = args;
     let db = global.database()?;
     let mut config = db.load_config()?;
@@ -434,7 +454,8 @@ fn command_import_activities(global: GlobalOpts, args: ImportCmdArgs) -> Result<
         .canonicalize()
         .map_err(|err| anyhow!("{:?} {}", path, err))?;
 
-    activity::import_path(&path, &db, &config, &prop_source)
+    let options = ImportOptions { activity_type };
+    activity::import_path(&path, &db, &config, &prop_source, &options)
 }
 
 fn command_render_tile(global: GlobalOpts, args: TileCmdArgs) -> Result<()> {

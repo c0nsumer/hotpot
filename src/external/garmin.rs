@@ -331,6 +331,31 @@ mod tests {
     }
 
     #[test]
+    fn type_keys_are_stored_under_canonical_names() {
+        let stored = |type_key: &str| {
+            let mut meta = fixture_activities().remove(0);
+            meta.activity_type = Some(TypeKey {
+                type_key: type_key.to_string(),
+            });
+
+            let mut props = meta.properties();
+            crate::activity_type::apply(&mut props);
+            (
+                props["activity_type"].clone(),
+                props.get("source_activity_type").cloned(),
+            )
+        };
+
+        // Most of Garmin's keys are the canonical names already.
+        assert_eq!(stored("cycling"), (json!("cycling"), None));
+        assert_eq!(stored("mountain_biking"), (json!("mountain_biking"), None));
+        assert_eq!(
+            stored("road_biking"),
+            (json!("road_cycling"), Some(json!("road_biking")))
+        );
+    }
+
+    #[test]
     fn selects_only_new_outdoor_activities() {
         let activities = fixture_activities();
         let ids = |known: &HashSet<String>| -> Vec<u64> {

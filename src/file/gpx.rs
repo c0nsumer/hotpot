@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::activity::RawActivity;
+use crate::activity_type;
 use crate::track_stats::{TrackPoint, TrackStats};
 
 /// Elements which hold only text, per the GPX schema, wherever they appear.
@@ -376,7 +377,10 @@ impl GpxMachine {
                 return Ok(None);
             }
 
-            properties.insert("activity_type".to_owned(), serde_json::Value::String(ty));
+            properties.insert(
+                activity_type::ACTIVITY_TYPE.to_owned(),
+                serde_json::Value::String(ty),
+            );
         }
 
         if points.is_empty() {
