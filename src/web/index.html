@@ -115,6 +115,13 @@
                                 <label>Tile URL</label>
                                 <div id="tile-url" title="Click to copy">• • •</div>
                             </div>
+                            <div class="form-row">
+                                <label>Open in</label>
+                                <div class="editor-links">
+                                    <span class="modal-link" id="open-josm">JOSM</span>
+                                    <a class="modal-link" id="open-id" target="_blank" rel="noopener">iD</a>
+                                </div>
+                            </div>
                         </fieldset>
                     </form>
 
@@ -191,6 +198,8 @@
             warnings: document.getElementById("warnings-container"),
             activityCount: document.getElementById("activity-count"),
             tileUrl: document.getElementById("tile-url"),
+            openJosm: document.getElementById("open-josm"),
+            openId: document.getElementById("open-id"),
         };
 
         const presetList = globalThis.GRADIENT_PRESETS;
@@ -297,6 +306,7 @@
             .watch(["$tileUrl"], ({ $tileUrl }) => {
                 nodes.tileUrl.innerText = `${$tileUrl}`;
             })
+            .watch(["color", "gradient", "size"], () => updateIdLink())
             .watch((state) => {
                 const params = Object.entries(state)
                     .filter(([k, v]) => !k.startsWith("$") && v != null);
@@ -320,18 +330,97 @@
             ? new ActivityInspector(map, options)
             : null;
 
+        // Tile URL template for use outside of this page. Other programs
+        // lay tiles out on a 256px grid and don't know `{ratio}`, so pick
+        // the image size that matches what the map shows here.
+        function externalTileUrl(zoom, queryString) {
+            const size = options.size === "512" ? "@small" : "";
+            return `${window.location.origin}/tile/${zoom}/{x}/{y}${size}?${queryString}`;
+        }
+
         nodes.tileUrl.addEventListener("click", async () => {
-            const url = window.location.origin + nodes.tileUrl.innerText;
+            const url = externalTileUrl("{z}", options.$queryString);
             if (navigator.share) {
                 await navigator.share({ url });
-            } else {
+            } else if (navigator.clipboard) {
                 await navigator.clipboard.writeText(url);
+            } else {
+                // No clipboard access on plain http, other than localhost.
+                window.prompt("Tile URL", url);
+                return;
             }
 
             const original = nodes.tileUrl.innerText;
             nodes.tileUrl.innerText = "Copied!";
             setTimeout(() => (nodes.tileUrl.innerText = original), 1500);
         });
+
+        let editorMessage = null;
+        function setEditorMessage(text) {
+            editorMessage?.remove();
+            editorMessage = text ? createElement.div({}, text) : null;
+            if (editorMessage) nodes.warnings.append(editorMessage);
+        }
+
+        nodes.openJosm.addEventListener("click", async () => {
+            const bounds = map.getBounds();
+            const view = encodeQueryString({
+                left: clamp(bounds.getWest(), -180, 180),
+                right: clamp(bounds.getEast(), -180, 180),
+                top: clamp(bounds.getNorth(), -90, 90),
+                bottom: clamp(bounds.getSouth(), -90, 90),
+            });
+            // JOSM takes everything after "&url=" as the URL, so it goes last.
+            const tiles = externalTileUrl("{zoom}", options.$queryString);
+            const imagery = `title=Hotpot&type=tms&max_zoom=${globalThis.MAX_ZOOM}&url=${encodeURIComponent(tiles)}`;
+
+            setEditorMessage(null);
+            try {
+                for (const command of [`imagery?${imagery}`, `zoom?${view}`]) {
+                    const res = await fetch(`http://127.0.0.1:8111/${command}`);
+                    if (!res.ok) return setEditorMessage("JOSM refused the request.");
+                }
+            } catch {
+                return setEditorMessage(
+                    "JOSM didn't respond. Check that it's running with remote control enabled.",
+                );
+            }
+
+            nodes.openJosm.innerText = "Sent!";
+            setTimeout(() => (nodes.openJosm.innerText = "JOSM"), 1500);
+        });
+
+        // openstreetmap.org is an https page, so a browser only lets it load
+        // tiles from https or from this computer.
+        const idCanLoadTiles =
+            window.location.protocol === "https:" ||
+            ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+
+        function updateIdLink() {
+            const { lng, lat } = map.getCenter();
+            // iD counts zoom in 256px tiles, Maplibre in 512px tiles.
+            const position = [
+                Math.round(map.getZoom()) + 1,
+                lat.toFixed(5),
+                lng.toFixed(5),
+            ].join("/");
+            // iD publishes this URL in the imagery_used tag of each
+            // changeset, so leave out the filter and dates.
+            const { color, gradient } = options;
+            const tiles = externalTileUrl("{z}", encodeQueryString({ color, gradient }));
+            nodes.openId.href =
+                `https://www.openstreetmap.org/edit?editor=id#map=${position}` +
+                `&background=${encodeURIComponent(`custom:${tiles}`)}`;
+        }
+
+        map.on("moveend", () => updateIdLink());
+        nodes.openId.addEventListener("click", () =>
+            setEditorMessage(
+                idCanLoadTiles
+                    ? null
+                    : "iD may not be able to load tiles from this address. See Help.",
+            ),
+        );
 
         let basemapModified = false;
         nodes.basemapSelect.addEventListener("input", () => (basemapModified = true));
