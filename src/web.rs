@@ -384,27 +384,30 @@ async fn get_activities_inspect(
         return (StatusCode::BAD_REQUEST, "radius out of bounds").into_response();
     }
 
-    match inspect::activities_at(
-        &db,
-        &db_config,
-        &filter.into(),
-        center,
-        params.radius,
-        params.zoom,
-    )
-    .and_then(|geojson| Ok(serde_json::to_vec(&geojson)?))
-    {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/geo+json")],
-            body,
+    blocking_response(move || {
+        match inspect::activities_at(
+            &db,
+            &db_config,
+            &filter.into(),
+            center,
+            params.radius,
+            params.zoom,
         )
-            .into_response(),
-        Err(err) => {
-            tracing::error!("error looking up activities: {:?}", err);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        .and_then(|geojson| Ok(serde_json::to_vec(&geojson)?))
+        {
+            Ok(body) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/geo+json")],
+                body,
+            )
+                .into_response(),
+            Err(err) => {
+                tracing::error!("error looking up activities: {:?}", err);
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
         }
-    }
+    })
+    .await
 }
 
 async fn render_viewport(
@@ -435,36 +438,39 @@ async fn render_viewport(
 
     let filter = ActivityFilter::from(filter);
 
-    let etag = match check_etag(&db, &headers) {
-        Ok(etag) => etag,
-        Err(status) => return status.into_response(),
-    };
+    blocking_response(move || {
+        let etag = match check_etag(&db, &headers) {
+            Ok(etag) => etag,
+            Err(status) => return status.into_response(),
+        };
 
-    let gradient = match style.gradient() {
-        Ok(value) => value,
-        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
-    };
+        let gradient = match style.gradient() {
+            Ok(value) => value,
+            Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+        };
 
-    raster::render_view(
-        viewport,
-        gradient,
-        params.width,
-        params.height,
-        &filter,
-        &db,
-        &db_config,
-    )
-    .and_then(|png| {
-        Ok(cached_response(StatusCode::OK, &etag)
-            .header(header::CONTENT_TYPE, "image/png")
-            .body(png)?
-            .into_parts()
-            .into_response())
+        raster::render_view(
+            viewport,
+            gradient,
+            params.width,
+            params.height,
+            &filter,
+            &db,
+            &db_config,
+        )
+        .and_then(|png| {
+            Ok(cached_response(StatusCode::OK, &etag)
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(png)?
+                .into_parts()
+                .into_response())
+        })
+        .unwrap_or_else(|err| {
+            tracing::error!("error rendering tile: {:?}", err);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
     })
-    .unwrap_or_else(|err| {
-        tracing::error!("error rendering tile: {:?}", err);
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })
+    .await
 }
 
 async fn render_tile(
@@ -479,34 +485,52 @@ async fn render_tile(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let etag = match check_etag(&db, &headers) {
-        Ok(etag) => etag,
-        Err(status) => return status.into_response(),
-    };
+    blocking_response(move || {
+        let etag = match check_etag(&db, &headers) {
+            Ok(etag) => etag,
+            Err(status) => return status.into_response(),
+        };
 
-    let Some(tile) = Tile::checked(x, y_param.y, z) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+        let Some(tile) = Tile::checked(x, y_param.y, z) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
 
-    let gradient = match style.gradient() {
-        Ok(value) => value,
-        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
-    };
+        let gradient = match style.gradient() {
+            Ok(value) => value,
+            Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+        };
 
-    raster::rasterize_tile(tile, y_param.tile_size, &filter.into(), &db, &db_config)
-        .and_then(|raster| match raster {
-            Some(raster) => Ok(cached_response(StatusCode::OK, &etag)
-                .header(header::CONTENT_TYPE, "image/png")
-                .body(raster.encode_png(gradient))?
-                .into_parts()
-                .into_response()),
-            None => Ok(cached_response(StatusCode::NO_CONTENT, &etag)
-                .body(Body::empty())
-                .unwrap()
-                .into_response()),
-        })
+        raster::rasterize_tile(tile, y_param.tile_size, &filter.into(), &db, &db_config)
+            .and_then(|raster| match raster {
+                Some(raster) => Ok(cached_response(StatusCode::OK, &etag)
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(raster.encode_png(gradient))?
+                    .into_parts()
+                    .into_response()),
+                None => Ok(cached_response(StatusCode::NO_CONTENT, &etag)
+                    .body(Body::empty())
+                    .unwrap()
+                    .into_response()),
+            })
+            .unwrap_or_else(|err| {
+                tracing::error!("error rendering tile: {:?}", err);
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            })
+    })
+    .await
+}
+
+/// Run blocking work (SQLite queries, rasterizing, PNG encoding) on tokio's
+/// blocking thread pool, so it doesn't stall the async worker threads that
+/// every other connection shares.
+async fn blocking_response<F>(work: F) -> Response
+where
+    F: FnOnce() -> Response + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
         .unwrap_or_else(|err| {
-            tracing::error!("error rendering tile: {:?}", err);
+            tracing::error!("request handler failed: {:?}", err);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })
 }
