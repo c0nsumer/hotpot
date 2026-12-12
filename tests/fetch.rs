@@ -951,3 +951,63 @@ fn oversized_responses_are_refused() {
     );
     assert_eq!(stored_files(&db), ["garmin:1", "garmin:4"]);
 }
+
+/// A Garmin activity list which repeats itself, or never ends, is read to an
+/// end all the same.
+#[test]
+fn garmin_list_without_an_end() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let list_mock = |list: fn(usize) -> Vec<Value>| {
+        Mock::start(move |req| match req.path() {
+            TOKEN_PATH => Reply::status(200, GARMIN_JWT),
+            LIST_PATH => Reply::json(json!(list(req.query("start").unwrap().parse().unwrap()))),
+            path => {
+                let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                Reply::bytes(zip_of("a.gpx", track_for(id).as_bytes()))
+            }
+        })
+    };
+
+    // An activity was added while the list was read, so the last one of the
+    // first page is the first one of the second.
+    let mock = list_mock(|start| match start {
+        0 => (1..=100).map(|id| garmin_activity(id, "cycling")).collect(),
+        100 => (100..=120)
+            .map(|id| garmin_activity(id, "cycling"))
+            .collect(),
+        _ => panic!("no page at {start}"),
+    });
+    let (out, _) = fetch_garmin(&db, &mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 120 new activities from Garmin");
+    let mut downloaded = downloads(&mock);
+    downloaded.sort();
+    downloaded.dedup();
+    assert_eq!(downloaded.len(), 120);
+    assert_eq!(downloads(&mock).len(), 120);
+
+    // The same full page, whatever is asked for.
+    let mock = list_mock(|_| (1..=100).map(|id| garmin_activity(id, "cycling")).collect());
+    let (out, finished) = fetch_garmin(&db, &mock, &[]);
+    assert!(finished);
+    assert_eq!(stdout(&out), "Fetched 0 new activities from Garmin");
+    assert_eq!(mock.count(LIST_PATH), 2);
+
+    // Full pages of new activities, forever.
+    let mock = list_mock(|start| {
+        (0..100)
+            .map(|i| garmin_activity(1000 + (start + i) as u64, "indoor_cycling"))
+            .collect()
+    });
+    let (out, finished) = fetch_garmin(&db, &mock, &[]);
+    assert!(finished);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out).contains("didn't end within 1000 pages"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(mock.count(LIST_PATH), 1000);
+    assert_eq!(stored_files(&db).len(), 120);
+}

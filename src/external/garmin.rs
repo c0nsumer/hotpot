@@ -23,6 +23,10 @@ const BASE_URL_ENV: &str = "HOTPOT_GARMIN_URL";
 
 const PAGE_SIZE: usize = 100;
 
+/// The most pages of the activity list that are read: 100,000 activities,
+/// which is 27 a day over the longest window a fetch can ask for.
+const MAX_PAGES: usize = 1000;
+
 /// The most that's read of an access token. A real one is a JWT of about a
 /// kilobyte.
 const MAX_TOKEN_BYTES: usize = 64 * 1024;
@@ -179,8 +183,12 @@ impl GarminClient {
     pub async fn list_activities(&self, oldest: Date) -> Result<Vec<GarminActivity>> {
         let oldest = oldest.format(YYYY_MM_DD)?;
         let mut all = Vec::new();
+        // An activity can turn up on two pages, if the list changes while
+        // it's being read.
+        let mut seen = HashSet::new();
+        let mut start = 0;
 
-        loop {
+        for _ in 0..MAX_PAGES {
             let res = self
                 .http
                 .get(format!(
@@ -190,20 +198,28 @@ impl GarminClient {
                 .bearer_auth(&self.access_token)
                 .query(&[
                     ("startDate", oldest.as_str()),
-                    ("start", &all.len().to_string()),
+                    ("start", &start.to_string()),
                     ("limit", &PAGE_SIZE.to_string()),
                 ])
                 .send()
                 .await?;
 
             let page: Vec<GarminActivity> = unwrap_response(res).await?;
-            let is_last_page = page.len() < PAGE_SIZE;
-            all.extend(page);
+            let page_len = page.len();
+            let known = all.len();
+            all.extend(page.into_iter().filter(|a| seen.insert(a.activity_id)));
+            start += page_len;
 
-            if is_last_page {
+            // A full page of nothing new is a list which repeats itself, and
+            // would never end.
+            if page_len < PAGE_SIZE || all.len() == known {
                 return Ok(all);
             }
         }
+
+        Err(anyhow!(
+            "Garmin's activity list didn't end within {MAX_PAGES} pages"
+        ))
     }
 
     /// Download the original GPX/FIT/TCX file, returning the filename and content.
