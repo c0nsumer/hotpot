@@ -23,6 +23,9 @@ use hotpot::tile::{LngLat, Tile};
 
 pub use hotpot::*;
 
+/// Largest width or height, in pixels, of an image from `tile` or `render`.
+const MAX_RENDER_SIZE: u32 = 1 << 16;
+
 #[derive(Subcommand)]
 enum Commands {
     /// Query information about activities currently stored in the database.
@@ -191,7 +194,7 @@ struct TileCmdArgs {
     gradient: Option<LinearGradient>,
 
     /// Width of output image in pixels.
-    #[arg(short, long, default_value = "1024", value_parser = clamped(1u32..=(1 << 16)))]
+    #[arg(short, long, default_value = "1024", value_parser = clamped(1u32..=MAX_RENDER_SIZE))]
     width: u32,
 
     /// Path to output image.
@@ -208,12 +211,12 @@ struct RenderCmdArgs {
     viewport: WebMercatorViewport,
 
     /// Width of output image in pixels.
-    #[arg(short, long, default_value = "2048", value_parser = clamped(1u32..=(1 << 16)))]
+    #[arg(short, long, default_value = "2048", value_parser = clamped(1u32..=MAX_RENDER_SIZE))]
     width: u32,
 
     /// Height of output image in pixels. If unset, will be derived from aspect
     /// ratio of given bounds.
-    #[arg(short = 'H', long, value_parser = clamped(1u32..=(1 << 16)))]
+    #[arg(short = 'H', long, value_parser = clamped(1u32..=MAX_RENDER_SIZE))]
     height: Option<u32>,
 
     /// Select activities before this date (YYYY-MM-DD).
@@ -685,8 +688,9 @@ fn command_render_view(global: GlobalOpts, args: RenderCmdArgs) -> Result<()> {
         let aspect_ratio = viewport.height() / viewport.width();
         let scaled_height = aspect_ratio * width as f64;
 
-        // Ensure extreme aspect ratios don't end up with a zero-height image
-        scaled_height.max(1.0) as u32
+        // Ensure extreme aspect ratios don't end up with a zero-height image,
+        // or one taller than `--height` itself allows.
+        scaled_height.clamp(1.0, MAX_RENDER_SIZE as f64) as u32
     });
 
     let png = raster::render_view(viewport, &gradient, width, height, &filter, &db, &config)?;

@@ -492,6 +492,33 @@ fn test_export_pmtiles_with_empty_db() {
 }
 
 #[test]
+fn test_render_derived_height_is_limited() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let output = temp_dir.path().join("view.png");
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+
+    // A sliver of a viewport: the height that keeps its aspect ratio at this
+    // width is billions of pixels, which used to abort on allocation.
+    build_subcommand(
+        &db_path,
+        "render",
+        &[
+            "--bounds=0,-85,0.0001,85",
+            "--width=4",
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    )
+    .success();
+
+    let png = fs::read(&output).unwrap();
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    assert_eq!(height, 65536);
+}
+
+#[test]
 fn test_output_over_the_database_is_refused() {
     let temp_dir = tempdir().unwrap();
     let db_path = temp_dir.path().join("test.sqlite3");
