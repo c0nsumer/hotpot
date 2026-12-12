@@ -364,7 +364,31 @@ impl Config {
             }
         }
 
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Reject values which the renderer can't work with. These come from the
+    /// `config` table, which people edit by hand.
+    fn validate(&self) -> Result<()> {
+        let Some(max_zoom) = self.zoom_levels.iter().max() else {
+            anyhow::bail!("config: zoom_levels is empty");
+        };
+
+        // Pixel positions at the deepest stored zoom are computed as u32.
+        let fits = 1u32
+            .checked_shl(u32::from(*max_zoom))
+            .and_then(|tiles| tiles.checked_mul(self.tile_extent))
+            .is_some();
+        if self.tile_extent == 0 || !fits {
+            anyhow::bail!(
+                "config: tile_extent {} is not usable with zoom level {}",
+                self.tile_extent,
+                max_zoom
+            );
+        }
+
+        Ok(())
     }
 
     fn save(&self, conn: &mut rusqlite::Connection) -> Result<()> {
@@ -1434,6 +1458,47 @@ mod tests {
                 db.load_config().is_err(),
             ];
             assert!(results.contains(&true), "{sql}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn test_unusable_config_is_an_error() {
+        let bad = [
+            ("zoom_levels", "[]"),
+            ("zoom_levels", "[2, 6, 40]"),
+            ("zoom_levels", "[2, 6, 22]"),
+            ("tile_extent", "0"),
+            ("tile_extent", "65536"),
+            ("tile_extent", "4294967295"),
+        ];
+        for (key, value) in bad {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            apply_schema(&mut conn).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+                params![key, value],
+            )
+            .unwrap();
+
+            assert!(Config::load_from(&mut conn).is_err(), "{key} = {value}");
+        }
+
+        let good = [
+            ("zoom_levels", "[16]"),
+            ("zoom_levels", "[2, 6, 10, 14, 16, 18]"),
+            ("tile_extent", "512"),
+            ("tile_extent", "4096"),
+        ];
+        for (key, value) in good {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            apply_schema(&mut conn).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+                params![key, value],
+            )
+            .unwrap();
+
+            assert!(Config::load_from(&mut conn).is_ok(), "{key} = {value}");
         }
     }
 }
