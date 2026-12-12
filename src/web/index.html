@@ -323,6 +323,8 @@
                     case "none-white":
                         return mapStyleWhite;
                     case "raster":
+                        // No URL typed in yet
+                        if (!$rasterUrl) return { version: 8, sources: {}, layers: [] };
                         return {
                             version: 8,
                             sources: {
