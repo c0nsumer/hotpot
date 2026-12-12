@@ -689,7 +689,21 @@
                       : "");
         }
 
+        // Another tab saved, renamed, or deleted a basemap
+        function reloadSavedBasemaps() {
+            savedBasemaps.load();
+            if (savedName != null && !savedBasemaps.get(savedName)) savedName = null;
+        }
+
+        window.addEventListener("storage", (ev) => {
+            if (ev.key !== null && ev.key !== SavedBasemaps.STORAGE_KEY) return;
+            reloadSavedBasemaps();
+            updateBasemapSelect();
+            updateBasemapStatus();
+        });
+
         function saveBasemap() {
+            reloadSavedBasemaps();
             const basemap = {
                 name: nodes.basemapName.value.trim(),
                 url: nodes.rasterUrlInput.value.trim(),
@@ -802,7 +816,9 @@
         nodes.saveBasemap.addEventListener("click", () => saveBasemap());
         nodes.deleteBasemap.addEventListener("click", () => {
             // The name and URL stay in the form, so saving again undoes this.
-            savedBasemaps.remove(savedName);
+            const name = savedName;
+            reloadSavedBasemaps();
+            savedBasemaps.remove(name);
             savedName = null;
             updateBasemapSelect();
             updateBasemapStatus();

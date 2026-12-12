@@ -1092,6 +1092,11 @@ class SavedBasemaps {
 
   constructor() {
     this.items = [];
+    this.load();
+  }
+
+  // Read the list from storage. Another tab may have changed it since.
+  load() {
     try {
       const stored = window.localStorage.getItem(SavedBasemaps.STORAGE_KEY);
       this.items = JSON.parse(stored ?? "[]")
