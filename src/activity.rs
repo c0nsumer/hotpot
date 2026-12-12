@@ -390,7 +390,10 @@ fn parse_fit<R: Read>(reader: &mut R, keep_virtual: bool) -> Result<Option<RawAc
     let mut track_points = vec![];
 
     while !input.is_empty() {
-        let (rest, obj) = fit_stream.deserialize_next(input)?;
+        // fitparser indexes past the end of the input when a header says it
+        // is longer than what is left of the file, which panics.
+        let (rest, obj) = catch_unwind(AssertUnwindSafe(|| fit_stream.deserialize_next(input)))
+            .map_err(|_| anyhow!("FIT decoder panicked on malformed file"))??;
         input = rest;
 
         let msg = match obj {
@@ -1784,6 +1787,25 @@ mod tests {
                     "{line:?} at {epsilon}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_fit_header_longer_than_the_file_is_an_error() {
+        // The first byte is the length of the header, 12 or 14 in a real
+        // file. The last two are the header's checksum, which decides which
+        // of two places reads that many bytes.
+        for checksum in [[0x91, 0x8a], [0, 0]] {
+            let mut file = vec![0xf2, 0x20, 0x54, 0x08, 0, 0, 0, 0];
+            file.extend_from_slice(b".FIT");
+            file.extend_from_slice(&checksum);
+
+            let result = read(
+                std::io::Cursor::new(file),
+                MediaType::Fit,
+                Compression::None,
+            );
+            assert!(result.is_err(), "{checksum:?}");
         }
     }
 
