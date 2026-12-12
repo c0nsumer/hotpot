@@ -12,7 +12,7 @@ use time::Date;
 
 use hotpot::activity::{ImportOptions, PropertySource};
 
-use hotpot::db::{ActivityFilter, Database};
+use hotpot::db::{ActivityFilter, Database, MAX_FETCH_LOOKBACK_DAYS};
 use hotpot::export::ExportOptions;
 use hotpot::external::garmin::{GarminAuth, GarminClient};
 use hotpot::external::intervals_icu::{IntervalsIcuAuth, IntervalsIcuClient};
@@ -377,7 +377,7 @@ struct StravaAuthCmdArgs {
 #[derive(Args)]
 struct FetchCmdArgs {
     /// Number of days to look back for new activities.
-    #[arg(short, long, default_value = "30",  global = true, value_parser = clamped(1u32..=3650))]
+    #[arg(short, long, default_value = "30",  global = true, value_parser = clamped(1u32..=MAX_FETCH_LOOKBACK_DAYS))]
     lookback: u32,
 
     #[command(subcommand)]

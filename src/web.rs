@@ -25,7 +25,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::{DefaultOnFailure, TraceLayer};
 use tracing::Level;
 
-use crate::db::{ActivityFilter, Config as DbConfig, Database};
+use crate::db::{ActivityFilter, Config as DbConfig, Database, MAX_FETCH_LOOKBACK_DAYS};
 use crate::external::garmin::{GarminAuth, GarminClient};
 use crate::external::intervals_icu::{IntervalsIcuAuth, IntervalsIcuClient};
 use crate::filter::PropertyFilter;
@@ -811,6 +811,12 @@ async fn fetch_source(
     }
 
     let lookback_days = params.lookback.unwrap_or(DEFAULT_FETCH_LOOKBACK_DAYS);
+    if lookback_days > MAX_FETCH_LOOKBACK_DAYS {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("lookback must be at most {MAX_FETCH_LOOKBACK_DAYS} days"),
+        );
+    }
 
     match run_fetch(&state, &source, lookback_days).await {
         Some(Ok(n)) => (StatusCode::OK, format!("ingested {n} activities")),

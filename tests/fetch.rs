@@ -1011,3 +1011,63 @@ fn garmin_list_without_an_end() {
     assert_eq!(mock.count(LIST_PATH), 1000);
     assert_eq!(stored_files(&db).len(), 120);
 }
+
+/// `?lookback=` takes what `--lookback` does, and no more. A value of
+/// billions of days used to panic the request's task.
+#[test]
+fn fetch_endpoint_limits_the_lookback() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let garmin = garmin_mock(Garmin {
+        activities: vec![],
+        download: Box::new(|_| None),
+    });
+    let icu = icu_mock(Icu {
+        activities: vec![],
+        file: Box::new(|_| None),
+    });
+    let garmin_url = garmin.url();
+    let icu_url = format!("{}/api/v1", icu.url());
+    let mut server = Server::start(
+        &db,
+        &["serve", "--fetch"],
+        &[
+            ("GARMIN_API_KEY", GARMIN_KEY),
+            ("HOTPOT_GARMIN_URL", &garmin_url),
+            ("INTERVALS_ICU_API_KEY", ICU_KEY),
+            ("HOTPOT_INTERVALS_ICU_URL", &icu_url),
+        ],
+    )
+    .unwrap();
+
+    for source in ["garmin", "intervals.icu"] {
+        for lookback in ["3651", "3000000", "4294967295"] {
+            let res = http(
+                server.addr,
+                "POST",
+                &format!("/fetch/{source}?lookback={lookback}"),
+                &[],
+                b"",
+                Duration::from_secs(30),
+            )
+            .expect("an answer");
+            assert_eq!(res.status, 400, "{source} {lookback}");
+            assert_eq!(res.text(), "lookback must be at most 3650 days");
+        }
+    }
+    assert_eq!(garmin.requests().len() + icu.requests().len(), 0);
+
+    for source in ["garmin", "intervals.icu"] {
+        let res = server.post(&format!("/fetch/{source}?lookback=3650"), &[], "");
+        assert_eq!(res.status, 200);
+    }
+    assert_eq!(
+        garmin.requests()[1].query("startDate"),
+        Some(days_ago(3650))
+    );
+    assert_eq!(icu.requests()[0].query("oldest"), Some(days_ago(3650)));
+
+    assert!(server.is_running());
+    assert!(!server.log().contains("panicked"), "{}", server.log());
+}
