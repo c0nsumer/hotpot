@@ -17,6 +17,7 @@ thread_local! {
 }
 
 fuzz_target!(|data: &[u8]| {
+    hotpot_fuzz::allow_caught_panics();
     let mut b = Bytes(data);
     let pick = b.u8();
 

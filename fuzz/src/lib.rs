@@ -39,6 +39,17 @@ pub fn timed<T>(target: &str, data: &[u8], limit: Duration, f: impl FnOnce() -> 
     out
 }
 
+/// libfuzzer-sys aborts from its panic hook, which also fires for a panic that
+/// the code under test catches and turns into an error (hotpot does that
+/// around fitparser). Print the message instead. A panic which isn't caught
+/// still aborts: libfuzzer-sys catches it around the target and aborts there.
+pub fn allow_caught_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| eprintln!("panic: {info}")));
+    });
+}
+
 /// Bytes -> a little reader for hand-rolled structured inputs.
 pub struct Bytes<'a>(pub &'a [u8]);
 

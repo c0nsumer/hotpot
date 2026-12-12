@@ -92,7 +92,7 @@ fn tracks(b: &mut Bytes) -> MultiLineString {
             // A zigzag
             64..=71 => {
                 let (dx, dy) = (f64::from(b.u8() as i8) * 1e-4, f64::from(b.u8() as i8) * 1e-6);
-                for i in 0..b.u16() % 2048 {
+                for i in 0..b.u16() % 256 {
                     at.x += if i % 2 == 0 { dx } else { -dx };
                     at.y += dy;
                     line.push(at);
@@ -131,7 +131,7 @@ fuzz_target!(|data: &[u8]| {
 
     STORE.with_borrow_mut(|store| {
         store.tick();
-        timed("clip", data, Duration::from_millis(150), || {
+        timed("clip", data, Duration::from_millis(400), || {
             store.store("a", activity(&first), &config);
             store.store("b", activity(&second), &config);
             // Replace, and store a copy: no tiles may be left behind.

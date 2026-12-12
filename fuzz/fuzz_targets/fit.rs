@@ -31,6 +31,7 @@ fn wrap(body: &[u8]) -> Vec<u8> {
 }
 
 fuzz_target!(|data: &[u8]| {
+    hotpot_fuzz::allow_caught_panics();
     let Some((mode, body)) = data.split_first() else {
         return;
     };
