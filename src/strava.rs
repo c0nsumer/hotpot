@@ -259,7 +259,7 @@ impl<'a> StravaClient<'a> {
 
         // Make sure we have at least a minute left on the token
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if token.expires_at - 60 >= now {
+        if token.expires_at.saturating_sub(60) >= now {
             return Ok(token);
         }
 

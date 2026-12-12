@@ -751,3 +751,127 @@ fn oversized_strava_response_is_refused() {
     assert_eq!(res.status, 500);
     assert!(server.log().len() < 16 * 1024, "{}", server.log().len());
 }
+
+/// Token responses which aren't what they should be store nothing, and leave
+/// a stored token as it was.
+#[test]
+fn broken_token_responses_store_nothing() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    init_db(&db);
+
+    let good = json!({
+        "access_token": "fake-access-1",
+        "refresh_token": "fake-refresh-1",
+        "expires_at": 2000000000,
+        "athlete": { "id": ATHLETE },
+    });
+    let with = move |change: fn(&mut Value)| {
+        let mut token = good.clone();
+        change(&mut token);
+        token
+    };
+    let broken = vec![
+        json!({}),
+        json!([]),
+        Value::Null,
+        with(|t| t["athlete"] = Value::Null),
+        with(|t| t["athlete"] = json!({})),
+        with(|t| t["athlete"]["id"] = json!("777")),
+        with(|t| t["athlete"]["id"] = json!(-1)),
+        with(|t| t["athlete"]["id"] = json!(1.5)),
+        with(|t| t["access_token"] = Value::Null),
+        with(|t| t["access_token"] = json!(12345)),
+        with(|t| t["refresh_token"] = json!({})),
+        with(|t| t["expires_at"] = json!("tomorrow")),
+        with(|t| t["expires_at"] = json!(1e300)),
+        with(|t| {
+            t.as_object_mut().unwrap().remove("refresh_token");
+        }),
+    ];
+    let count = broken.len();
+
+    let mock = Mock::start(move |req| {
+        if req.method != "POST" {
+            return Reply::status(404, "not mocked");
+        }
+        // The authorization code, or the athlete's refresh token, picks the
+        // response.
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let picked = body["code"].as_str().or(body["refresh_token"].as_str());
+        let n: usize = picked.unwrap().rsplit('-').next().unwrap().parse().unwrap();
+        Reply::json(&broken[n])
+    });
+
+    let mut server = start(&db, &["strava-auth"], &mock);
+    for n in 0..count {
+        let res = server.get(&format!("/strava/auth/exchange_token?code=code-{n}"));
+        assert_eq!(res.status, 500, "response {n}");
+        assert_no_secrets(&res.text(), "the error page");
+    }
+    assert!(stored_tokens(&db).is_empty());
+    assert!(server.is_running());
+    assert_no_secrets(&server.log(), "the log");
+    drop(server);
+
+    let mut server = start(&db, &["serve", "--strava-webhook"], &mock);
+    // A refresh has no athlete in its response, so those don't matter to it.
+    for n in (0..3).chain(8..count) {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO strava_tokens VALUES (?, 'fake-access-0', ?, 0)",
+            rusqlite::params![ATHLETE, format!("fake-refresh-{n}")],
+        )
+        .unwrap();
+
+        let res = server.post_json("/strava/webhook", event(1));
+        assert_eq!(res.status, 500, "response {n}");
+        assert_eq!(
+            stored_tokens(&db),
+            [(
+                ATHLETE,
+                "fake-access-0".to_string(),
+                format!("fake-refresh-{n}"),
+                0
+            )]
+        );
+    }
+    assert!(server.is_running());
+    let log = server.log();
+    assert!(!log.contains("panicked"), "{log}");
+    assert_no_secrets(&log, "the log");
+}
+
+/// A token whose expiry is no time at all is refreshed, like an expired one.
+#[test]
+fn absurd_token_expiry() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let mock = Mock::start(|req| match (req.method.as_str(), req.path()) {
+        ("POST", "/api/v3/oauth/token") => Reply::json(json!({
+            "access_token": "fake-access-1",
+            "refresh_token": "fake-refresh-1",
+            "expires_at": now() + 3600,
+        })),
+        ("GET", "/api/v3/activities/1") => Reply::json(activity(1, "Ride", 52.5)),
+        _ => Reply::status(404, "not mocked"),
+    });
+    let mut server = start(&db, &["serve", "--strava-webhook"], &mock);
+
+    for (expires_at, refreshes) in [(i64::MIN, 1), (i64::MIN + 59, 2), (-1, 3), (i64::MAX, 3)] {
+        seed_token(&db, "fake-access-0", expires_at);
+        let res = http(
+            server.addr,
+            "POST",
+            "/strava/webhook",
+            &[("Content-Type", "application/json")],
+            event(1).to_string().as_bytes(),
+            Duration::from_secs(30),
+        )
+        .unwrap_or_else(|e| panic!("expires_at {expires_at}: {e}\n{}", server.log()));
+        assert_eq!(res.status, 200, "expires_at {expires_at}");
+        assert_eq!(mock.count("/api/v3/oauth/token"), refreshes, "{expires_at}");
+    }
+    assert!(server.is_running());
+}
