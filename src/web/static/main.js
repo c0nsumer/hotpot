@@ -148,27 +148,35 @@ function encodeQueryString(obj) {
     .join("&");
 }
 
-function createUploadModal() {
+// `onAdded` is called after a batch of files in which at least one new
+// activity was added.
+function createUploadModal(onAdded) {
   const { div, form, input, label, p, code } = createElement;
 
   const resultContainer = div({ class: "__results" });
   const progressBar = div({ class: "__progress" });
+  let added = false;
 
   const uploader = new FileUploader({
     onProgress({ fileName, success, message, progress }) {
       resultContainer.style.display = "block";
       progressBar.style.opacity = 1;
       progressBar.style.width = `${progress}%`;
+      const classes = ["__row", success ? "--success" : "--error"];
+      if (success && message) classes.push("--note");
       resultContainer.prepend(
-        div({ class: `__row ${success ? "--success" : "--error"}` }, [
+        div({ class: classes.join(" ") }, [
           div({ class: "__file", title: fileName }, fileName),
           message,
         ]),
       );
+      added ||= success && !message;
     },
 
     onComplete() {
       progressBar.style.opacity = 0;
+      if (added) onAdded?.();
+      added = false;
     },
   });
 
@@ -298,7 +306,13 @@ class FileUploader {
     }
 
     if (res.status === 200) {
-      return { success: true, message: null };
+      // The server also answers 200 for a file whose activity it already
+      // has, and says so in the body
+      const text = await res.text().catch(() => "");
+      return {
+        success: true,
+        message: text.startsWith("duplicate") ? "already imported" : null,
+      };
     } else if (res.status === 401) {
       // Unauthorized -- retriable if user updates the token
       if (this.updateAPIToken()) {
@@ -781,6 +795,10 @@ class ActivityInspector {
 }
 
 class UploadButton {
+  constructor(onAdded) {
+    this.onAdded = onAdded;
+  }
+
   onAdd(_map) {
     const { div, button } = createElement;
 
@@ -801,7 +819,7 @@ class UploadButton {
       {
         class: "maplibregl-ctrl maplibregl-ctrl-group",
         contextmenu: (ev) => ev.preventDefault(),
-        click: () => createUploadModal(),
+        click: () => createUploadModal(this.onAdded),
       },
       btn,
     );

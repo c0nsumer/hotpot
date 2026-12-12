@@ -386,32 +386,7 @@
                 styleFromOptions = true;
             })
             .watch(["$layers", "size"], () => updateMapLayers())
-            .watch(["$queryString"], async ({ $queryString }) => {
-                const { div } = createElement;
-                const request = ++countRequest;
-                const { count, warnings } = await fetch(
-                    `/api/activity-count?${$queryString}`,
-                )
-                    .then(async (res) => [res.status, await res.text()])
-                    .catch(() => [0, "Couldn't reach the server."])
-                    .then(([status, text]) =>
-                        status === 200
-                            ? { count: text, warnings: null }
-                            : { count: null, warnings: text || `The server returned an error (${status}).` },
-                    );
-
-                // A slow reply for an older filter, or for another layer
-                if (request !== countRequest) return;
-
-                // Without a count, don't leave the last one looking current
-                document
-                    .querySelectorAll(".activity-count")
-                    .forEach((el) => (el.innerText = count ?? "• • •"));
-
-                warnings != null
-                    ? nodes.warnings.replaceChildren(div({}, warnings))
-                    : nodes.warnings.replaceChildren();
-            })
+            .watch(["$queryString"], ({ $queryString }) => updateActivityCount($queryString))
             .watch(["$tileUrl"], ({ $tileUrl }) => {
                 nodes.tileUrl.innerText = `${$tileUrl}`;
             })
@@ -464,6 +439,32 @@
         });
 
         let countRequest = 0;
+        async function updateActivityCount($queryString) {
+            const { div } = createElement;
+            const request = ++countRequest;
+            const { count, warnings } = await fetch(
+                `/api/activity-count?${$queryString}`,
+            )
+                .then(async (res) => [res.status, await res.text()])
+                .catch(() => [0, "Couldn't reach the server."])
+                .then(([status, text]) =>
+                    status === 200
+                        ? { count: text, warnings: null }
+                        : { count: null, warnings: text || `The server returned an error (${status}).` },
+                );
+
+            // A slow reply for an older filter, or for another layer
+            if (request !== countRequest) return;
+
+            // Without a count, don't leave the last one looking current
+            document
+                .querySelectorAll(".activity-count")
+                .forEach((el) => (el.innerText = count ?? "• • •"));
+
+            warnings != null
+                ? nodes.warnings.replaceChildren(div({}, warnings))
+                : nodes.warnings.replaceChildren();
+        }
 
         const layerInputKeys = ["after", "before", "filter"];
         const layerInput = (key) => document.getElementById(key);
@@ -927,16 +928,28 @@
         // What each heatmap source on the map was last made from
         const heatmapSources = new Map();
 
+        // Counts uploads that added activities. The heatmap and the
+        // activity count are fetched again after each.
+        let activitiesVersion = 0;
+        function activitiesAdded() {
+            activitiesVersion++;
+            updateMapLayers();
+            updateActivityCount(options.$queryString);
+        }
+
         // Make the map's heatmap layers match `options.$layers`: one raster
         // layer each, named `hotpot-0` and up from the bottom.
         function updateHeatmapLayers() {
             const layers = options.$layers;
+            // After an upload the tile URLs get a parameter the server
+            // ignores, so the browser doesn't answer from its cache
+            const tileVersion = activitiesVersion ? `&v=${activitiesVersion}` : "";
 
             // From the top down, so the layer to insert below already exists
             for (let i = MAX_LAYERS - 1; i >= 0; i--) {
                 const id = `hotpot-${i}`;
                 const layer = layers[i];
-                const made = layer ? `${options.size} ${layer.tileUrl}` : null;
+                const made = layer ? `${options.size} ${activitiesVersion} ${layer.tileUrl}` : null;
 
                 if (map.getSource(id) && heatmapSources.get(id) !== made) {
                     map.removeLayer(id);
@@ -950,7 +963,7 @@
                     );
                     map.addSource(id, {
                         type: "raster",
-                        tiles: [layer.tileUrl],
+                        tiles: [layer.tileUrl + tileVersion],
                         tileSize: +options.size,
                         minzoom: 0,
                         maxzoom: globalThis.MAX_ZOOM,
@@ -977,7 +990,7 @@
         map.addControl(new maplibregl.NavigationControl());
 
         globalThis.UPLOADS_ENABLED &&
-            map.addControl(new UploadButton(), "top-right");
+            map.addControl(new UploadButton(activitiesAdded), "top-right");
 
         globalThis.RENDER_ENABLED &&
             map.addControl(new ExportButton(options), "top-right");
