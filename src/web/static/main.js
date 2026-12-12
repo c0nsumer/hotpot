@@ -2049,9 +2049,16 @@ async function createAddLayerModal(onAdd) {
       .catch(() => null),
   ]);
 
-  const values = (types?.values ?? []).filter(
-    ({ value }) => typeof value === "string" && value,
-  );
+  // A type holding both kinds of quote can't be written as a filter, so
+  // there's no layer to make for it
+  const values = (types?.values ?? [])
+    .filter(({ value }) => typeof value === "string" && value)
+    .map(({ value, count }) => ({
+      value,
+      count,
+      filter: formatFilterRow({ key, op: "=", value, kind: "string" }),
+    }))
+    .filter(({ filter }) => filter != null);
   if (values.length === 0) return onAdd(null);
 
   const fmt = new Intl.NumberFormat();
@@ -2077,12 +2084,8 @@ async function createAddLayerModal(onAdd) {
       ]),
       div({ class: "__body" }, [
         row(div({}, "All activities"), total, null),
-        ...values.map(({ value, count }) =>
-          row(
-            div({ class: "__prop", title: value }, value),
-            count,
-            formatFilterRow({ key, op: "=", value, kind: "string" }),
-          ),
+        ...values.map(({ value, count, filter }) =>
+          row(div({ class: "__prop", title: value }, value), count, filter),
         ),
         types.truncated
           ? div({ class: "__row" }, "Only the most common types are listed.")
