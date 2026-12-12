@@ -706,70 +706,24 @@ async fn upload_activity(
                 return (err.status(), "invalid multipart request");
             }
         };
-        let reader = Cursor::new(bytes);
 
-        // A GPX file can hold several tracks, each stored as its own activity.
-        let file_key = format!("upload:{}", file_name);
-        let mut added = 0;
-        let mut duplicates = 0;
-        let mut tracks = 0;
-        let mut read_whole_file = true;
-        // Keys of the tracks with nothing in them to store
-        let mut empty = vec![];
-        for (index, activity) in activity::read_all(reader, media_type, comp, false).enumerate() {
-            tracks = index + 1;
-            let activity = match activity {
-                Ok(Some(activity)) => activity,
-                Ok(None) => {
-                    empty.push(activity::track_key(&file_key, index));
-                    continue;
-                }
-                Err(err) => {
-                    tracing::error!(track = index + 1, "failed to read activity: {:?}", err);
-                    read_whole_file = false;
-                    continue;
-                }
-            };
+        // Reading and storing a file is CPU and SQLite work, tens of
+        // milliseconds for a long activity and far more for a file made to be
+        // slow. On an async worker thread that would hold up every other
+        // connection the thread serves.
+        let (db, db_config) = (db.clone(), db_config.clone());
+        let stored = tokio::task::spawn_blocking(move || {
+            store_upload(&db, &db_config, &file_name, media_type, comp, bytes)
+        })
+        .await;
 
-            let activity_id = activity::track_key(&file_key, index);
-
-            match db.connection().and_then(|mut conn| {
-                activity::upsert_unique(&mut conn, &activity_id, activity, &db_config)
-            }) {
-                Ok(activity::Upserted::Duplicate { of, .. }) => {
-                    tracing::info!(
-                        file = activity_id,
-                        duplicate_of = of,
-                        "not added, duplicate of another activity"
-                    );
-                    duplicates += 1;
-                }
-                Ok(_) => added += 1,
-                Err(err) => {
-                    tracing::error!("failed to insert activity: {:?}", err);
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
-                }
+        match stored {
+            Ok(Ok(added)) => any_added |= added,
+            Ok(Err(response)) => return response,
+            Err(err) => {
+                tracing::error!("upload failed: {:?}", err);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
             }
-        }
-
-        if added == 0 && duplicates == 0 {
-            return (StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file");
-        }
-        any_added |= added > 0;
-
-        // The same name again replaces what was there. If the file now has
-        // fewer tracks, the tracks it no longer has go too. (Not after a read
-        // error: then how many tracks the file has isn't known.) So does
-        // what was stored for a track which is still there but is empty now.
-        if let Err(err) = db.connection().and_then(|mut conn| {
-            activity::delete_keys(&mut conn, &empty)?;
-            if read_whole_file {
-                activity::delete_tracks_beyond(&mut conn, &file_key, tracks)?;
-            }
-            Ok(())
-        }) {
-            tracing::error!("failed to remove old tracks: {:?}", err);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
         }
     }
 
@@ -784,6 +738,85 @@ async fn upload_activity(
     } else {
         (StatusCode::OK, "duplicate activity, not added")
     }
+}
+
+/// Read the activities in an uploaded file and store them. Returns whether
+/// any was added (rather than all being duplicates), or the response to give
+/// if the file couldn't be stored.
+fn store_upload(
+    db: &Database,
+    db_config: &DbConfig,
+    file_name: &str,
+    media_type: activity::MediaType,
+    comp: activity::Compression,
+    bytes: axum::body::Bytes,
+) -> Result<bool, (StatusCode, &'static str)> {
+    let reader = Cursor::new(bytes);
+
+    // A GPX file can hold several tracks, each stored as its own activity.
+    let file_key = format!("upload:{}", file_name);
+    let mut added = 0;
+    let mut duplicates = 0;
+    let mut tracks = 0;
+    let mut read_whole_file = true;
+    // Keys of the tracks with nothing in them to store
+    let mut empty = vec![];
+    for (index, activity) in activity::read_all(reader, media_type, comp, false).enumerate() {
+        tracks = index + 1;
+        let activity = match activity {
+            Ok(Some(activity)) => activity,
+            Ok(None) => {
+                empty.push(activity::track_key(&file_key, index));
+                continue;
+            }
+            Err(err) => {
+                tracing::error!(track = index + 1, "failed to read activity: {:?}", err);
+                read_whole_file = false;
+                continue;
+            }
+        };
+
+        let activity_id = activity::track_key(&file_key, index);
+
+        match db.connection().and_then(|mut conn| {
+            activity::upsert_unique(&mut conn, &activity_id, activity, db_config)
+        }) {
+            Ok(activity::Upserted::Duplicate { of, .. }) => {
+                tracing::info!(
+                    file = activity_id,
+                    duplicate_of = of,
+                    "not added, duplicate of another activity"
+                );
+                duplicates += 1;
+            }
+            Ok(_) => added += 1,
+            Err(err) => {
+                tracing::error!("failed to insert activity: {:?}", err);
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "something went wrong"));
+            }
+        }
+    }
+
+    if added == 0 && duplicates == 0 {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file"));
+    }
+
+    // The same name again replaces what was there. If the file now has
+    // fewer tracks, the tracks it no longer has go too. (Not after a read
+    // error: then how many tracks the file has isn't known.) So does
+    // what was stored for a track which is still there but is empty now.
+    if let Err(err) = db.connection().and_then(|mut conn| {
+        activity::delete_keys(&mut conn, &empty)?;
+        if read_whole_file {
+            activity::delete_tracks_beyond(&mut conn, &file_key, tracks)?;
+        }
+        Ok(())
+    }) {
+        tracing::error!("failed to remove old tracks: {:?}", err);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "something went wrong"));
+    }
+
+    Ok(added > 0)
 }
 
 /// Number of days a fetch looks back for new activities when `?lookback` is not
@@ -902,6 +935,31 @@ fn trace_request(res: &Response, latency: Duration, _span: &tracing::Span) {
         size = res.size_hint().exact(),
         "response"
     );
+}
+
+/// Entry points for the fuzz targets in `fuzz/`. Only built by `cargo fuzz`.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    use super::*;
+
+    /// A router with every route that needs no outside service.
+    pub fn router(db: Database) -> Router {
+        Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: true,
+                render: true,
+                fetch: false,
+                inspect: true,
+            },
+        }
+        .build_router(db)
+        .unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -1444,6 +1502,39 @@ mod tests {
             ["upload:a.gpx", "upload:a.gpx.gpx", "upload:a.gpx.gpx#2"]
         );
         assert_eq!(tile_rows(), 0, "no tile rows left without an activity");
+    }
+
+    #[tokio::test]
+    async fn test_upload_leaves_the_worker_thread_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(&dir.path().join("test.sqlite3")).unwrap();
+        let router = upload_router(db);
+
+        // This test's runtime has one thread, so the two requests take turns
+        // on it. The upload is given the first turn. If it reads and stores
+        // the file there, it's finished before the other request is looked
+        // at. If it hands that work off, the other request is answered first.
+        let order = std::sync::Mutex::new(vec![]);
+        let content = gpx(&[1]);
+        let upload = async {
+            let (status, _) = upload(&router, "a.gpx", &content).await;
+            order.lock().unwrap().push("upload");
+            status
+        };
+        let other = async {
+            let request = axum::http::Request::builder()
+                .uri("/static/style.css")
+                .body(Body::empty())
+                .unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            order.lock().unwrap().push("other");
+            status
+        };
+
+        let (upload_status, other_status) = tokio::join!(upload, other);
+        assert_eq!(upload_status, StatusCode::OK);
+        assert_eq!(other_status, StatusCode::OK);
+        assert_eq!(*order.lock().unwrap(), ["other", "upload"]);
     }
 
     #[tokio::test]

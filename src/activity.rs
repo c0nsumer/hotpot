@@ -390,7 +390,10 @@ fn parse_fit<R: Read>(reader: &mut R, keep_virtual: bool) -> Result<Option<RawAc
     let mut track_points = vec![];
 
     while !input.is_empty() {
-        let (rest, obj) = fit_stream.deserialize_next(input)?;
+        // fitparser indexes past the end of the input when a header says it
+        // is longer than what is left of the file, which panics.
+        let (rest, obj) = catch_unwind(AssertUnwindSafe(|| fit_stream.deserialize_next(input)))
+            .map_err(|_| anyhow!("FIT decoder panicked on malformed file"))??;
         input = rest;
 
         let msg = match obj {
@@ -905,22 +908,50 @@ fn upsert_tx(
     Ok(activity_id)
 }
 
+/// How many point-to-chord distances [`simplify_line`] may work out for each
+/// point of a line before it stops splitting at the farthest point. See there.
+const SIMPLIFY_WORK_PER_POINT: usize = 256;
+
+/// Once that's used up, a range longer than this is cut into pieces this long.
+const SIMPLIFY_CHUNK: usize = 64;
+
 /// Ramer-Douglas-Peucker simplification, keeping exactly the points that
-/// `geo::Simplify` keeps.
+/// `geo::Simplify` keeps, for any line a recording gives.
 ///
 /// `geo` recurses once per split. A line which splits off one point at a time
 /// (a sawtooth of some 8,000 points within one tile is enough) goes deep
 /// enough to overflow the stack of the thread it runs on, which aborts the
 /// process. This keeps the ranges still to be split on the heap instead.
+///
+/// Such a line also takes time which grows with the square of its length,
+/// since every split looks at all the points left: seconds for a 1MB file,
+/// and many minutes for the largest file which can be uploaded. So the work
+/// is counted, and a line which has used [`SIMPLIFY_WORK_PER_POINT`] distances
+/// per point has what is left of it cut at every [`SIMPLIFY_CHUNK`]th point,
+/// with those points kept and each piece simplified as before. That's still
+/// within `epsilon` of the line, with more points than it needed, and it
+/// bounds the time by the length of the line.
+///
+/// A recorded track, which splits somewhere in the middle more often than
+/// not, uses a small fraction of that. No line of up to
+/// `2 * SIMPLIFY_WORK_PER_POINT` points can use it up, whatever its shape.
 fn simplify_line(line: &LineString<f64>, epsilon: f64) -> LineString<f64> {
+    simplify_line_counted(line, epsilon).0
+}
+
+/// As [`simplify_line`], also returning how many distances were worked out.
+fn simplify_line_counted(line: &LineString<f64>, epsilon: f64) -> (LineString<f64>, usize) {
     let coords = &line.0;
     if coords.len() <= 2 || epsilon <= 0.0 {
-        return line.clone();
+        return (line.clone(), 0);
     }
 
     let mut keep = vec![false; coords.len()];
     keep[0] = true;
     keep[coords.len() - 1] = true;
+
+    let budget = coords.len().saturating_mul(SIMPLIFY_WORK_PER_POINT);
+    let mut work = 0;
 
     let mut ranges = vec![(0, coords.len() - 1)];
     while let Some((first, last)) = ranges.pop() {
@@ -928,12 +959,25 @@ fn simplify_line(line: &LineString<f64>, epsilon: f64) -> LineString<f64> {
             continue;
         }
 
+        if work > budget && last - first > SIMPLIFY_CHUNK {
+            let mut from = first;
+            while last - from > SIMPLIFY_CHUNK {
+                let to = from + SIMPLIFY_CHUNK;
+                keep[to] = true;
+                ranges.push((from, to));
+                from = to;
+            }
+            ranges.push((from, last));
+            continue;
+        }
+        work += last - first - 1;
+
         // The point furthest from the line between the ends. Of several
         // equally far, the last one, as `geo` has it.
-        let chord = geo::Line::new(coords[first], coords[last]);
+        let chord = ChordDistance::new(coords[first], coords[last]);
         let mut farthest = (first, 0.0);
         for (i, coord) in coords.iter().enumerate().take(last).skip(first + 1) {
-            let distance = Euclidean.distance(*coord, &chord);
+            let distance = chord.to(*coord);
             if distance >= farthest.1 {
                 farthest = (i, distance);
             }
@@ -946,11 +990,62 @@ fn simplify_line(line: &LineString<f64>, epsilon: f64) -> LineString<f64> {
         }
     }
 
-    coords
+    let simplified = coords
         .iter()
         .zip(keep)
         .filter_map(|(coord, keep)| keep.then_some(*coord))
-        .collect()
+        .collect();
+    (simplified, work)
+}
+
+/// The distance from a point to the line segment between two others, for
+/// many points and one segment.
+///
+/// This is `Euclidean.distance(point, &Line::new(start, end))` step for step,
+/// so that it gives the same number down to the last bit: which of two
+/// nearly equally far points is kept depends on it. What it saves is working
+/// out the length of the segment again for every point, which was most of
+/// the time simplification took.
+struct ChordDistance {
+    start: geo_types::Coord<f64>,
+    end: geo_types::Coord<f64>,
+    dx: f64,
+    dy: f64,
+    /// `None` if the ends are the same point, or so close or so far apart
+    /// that `geo` takes a slower path. Then so does this.
+    length: Option<(f64, f64)>,
+}
+
+impl ChordDistance {
+    fn new(start: geo_types::Coord<f64>, end: geo_types::Coord<f64>) -> Self {
+        let (dx, dy) = (end.x - start.x, end.y - start.y);
+        let squared = dx * dx + dy * dy;
+        let usual = start != end && squared.is_finite() && squared >= f64::MIN_POSITIVE;
+        ChordDistance {
+            start,
+            end,
+            dx,
+            dy,
+            length: usual.then(|| (squared, dx.hypot(dy))),
+        }
+    }
+
+    #[inline]
+    fn to(&self, point: geo_types::Coord<f64>) -> f64 {
+        let Some((squared, length)) = self.length else {
+            return Euclidean.distance(point, &geo::Line::new(self.start, self.end));
+        };
+
+        let (px, py) = (point.x - self.start.x, point.y - self.start.y);
+        let r = (px * self.dx + py * self.dy) / squared;
+        if r <= 0.0 {
+            return (self.start.x - point.x).hypot(self.start.y - point.y);
+        }
+        if r >= 1.0 {
+            return (self.end.x - point.x).hypot(self.end.y - point.y);
+        }
+        ((py * self.dx - px * self.dy) / squared).abs() * length
+    }
 }
 
 /// A start time as it's stored: in UTC, or not at all if it can't be written
@@ -1696,6 +1791,58 @@ mod tests {
     }
 
     #[test]
+    fn test_fit_header_longer_than_the_file_is_an_error() {
+        // The first byte is the length of the header, 12 or 14 in a real
+        // file. The last two are the header's checksum, which decides which
+        // of two places reads that many bytes.
+        for checksum in [[0x91, 0x8a], [0, 0]] {
+            let mut file = vec![0xf2, 0x20, 0x54, 0x08, 0, 0, 0, 0];
+            file.extend_from_slice(b".FIT");
+            file.extend_from_slice(&checksum);
+
+            let result = read(
+                std::io::Cursor::new(file),
+                MediaType::Fit,
+                Compression::None,
+            );
+            assert!(result.is_err(), "{checksum:?}");
+        }
+    }
+
+    #[test]
+    fn test_chord_distance_is_geo_distance_to_the_bit() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Whole pixels (where ties come from), fractions, and the far ends
+        // of what a float holds.
+        let mut coord = |kind: u64| -> geo_types::Coord<f64> {
+            let mut one = || match kind % 4 {
+                0 => (next() % 8) as f64,
+                1 => (next() % 2049) as f64,
+                2 => (next() % 1_000_000) as f64 / 977.0 - 500.0,
+                _ => [0.0, 1e-200, -1e-170, 1e160, -1e300, f64::MAX, 5e-324][(next() % 7) as usize],
+            };
+            (one(), one()).into()
+        };
+
+        for case in 0..200_000_u64 {
+            let (start, end, point) = (coord(case), coord(case / 4), coord(case / 16));
+            let ours = ChordDistance::new(start, end).to(point);
+            let geos = Euclidean.distance(point, &geo::Line::new(start, end));
+            assert_eq!(
+                ours.to_bits(),
+                geos.to_bits(),
+                "{point:?} to {start:?}-{end:?}: {ours} != {geos}"
+            );
+        }
+    }
+
+    #[test]
     fn test_simplify_line_survives_a_long_sawtooth() {
         // Every peak is as far from the line between the ends as every other,
         // so each split takes off a single point. `geo::Simplify` overflows
@@ -1704,9 +1851,59 @@ mod tests {
             .map(|i| (f64::from(i) * 0.01, f64::from(i % 2) * 14.0))
             .collect();
 
-        // Nearly every point is a corner, and kept.
+        // Left to itself it keeps nearly every point, each being a corner.
+        // It runs out of work long before that (see `simplify_line`), and
+        // what is left is kept at every `SIMPLIFY_CHUNK`th point at least.
         let simplified = simplify_line(&line, 4.0);
-        assert!(simplified.0.len() > line.0.len() / 2);
+        assert!(simplified.0.len() > line.0.len() / (SIMPLIFY_CHUNK + 1));
+        assert!(simplified.0.len() < line.0.len());
+    }
+
+    /// A line of `len` points where every split takes off the first point
+    /// left: the peaks get closer to the line between the ends as they go.
+    fn sawtooth(len: u32) -> LineString<f64> {
+        (0..len)
+            .map(|i| (f64::from(i) * 0.01, f64::from(i % 2) * 14.0))
+            .collect()
+    }
+
+    #[test]
+    fn test_simplify_line_work_grows_with_the_length_of_the_line() {
+        let len = 40_000;
+        let line = sawtooth(len as u32);
+        let (simplified, work) = simplify_line_counted(&line, 4.0);
+
+        // Splitting off a point at a time would take len * len / 2 distances,
+        // 800 million here.
+        assert!(
+            work <= len * (SIMPLIFY_WORK_PER_POINT + SIMPLIFY_CHUNK),
+            "{work} distances for {len} points"
+        );
+
+        // It's still a simplification: the same ends, points of the line in
+        // their order, and every point left out within epsilon of the part
+        // which stands in for it.
+        assert_eq!(simplified.0.first(), line.0.first());
+        assert_eq!(simplified.0.last(), line.0.last());
+        let mut kept = simplified.0.windows(2);
+        let mut part = kept.next().unwrap();
+        for coord in &line.0 {
+            // x only goes up, so it says which part a point belongs to.
+            while coord.x > part[1].x {
+                part = kept.next().expect("kept points are in line order");
+            }
+            let distance = Euclidean.distance(*coord, &geo::Line::new(part[0], part[1]));
+            assert!(distance <= 4.0, "{coord:?} is {distance} from {part:?}");
+        }
+        assert!(kept.next().is_none());
+    }
+
+    #[test]
+    fn test_simplify_line_is_exact_for_a_short_sawtooth() {
+        // The worst shape there is, at the longest length which can't run
+        // out of work whatever its shape.
+        let line = sawtooth(2 * SIMPLIFY_WORK_PER_POINT as u32);
+        assert_eq!(simplify_line(&line, 4.0), line.simplify(4.0));
     }
 
     #[test]

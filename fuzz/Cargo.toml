@@ -1,0 +1,93 @@
+[package]
+name = "hotpot-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hotpot = { path = ".." }
+flate2 = "1"
+geo-types = "0.7"
+rusqlite = "0.42"
+serde_json = "1"
+time = "0.3"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["rt"] }
+polyline = "0.11"
+
+# Keep this crate out of any parent workspace.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "fit"
+path = "fuzz_targets/fit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpx"
+path = "fuzz_targets/gpx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcx"
+path = "fuzz_targets/tcx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clip"
+path = "fuzz_targets/clip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filter"
+path = "fuzz_targets/filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "misc"
+path = "fuzz_targets/misc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sources"
+path = "fuzz_targets/sources.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raster"
+path = "fuzz_targets/raster.rs"
+test = false
+doc = false
+bench = false

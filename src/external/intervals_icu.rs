@@ -325,6 +325,57 @@ async fn ingest_activity(
     Ok(true)
 }
 
+/// Entry points for the fuzz targets in `fuzz/`. Only built by `cargo fuzz`.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    use super::*;
+
+    /// What a fetch does with the activity list, one activity's metadata, and
+    /// its downloaded file, without the network.
+    pub fn ingest(
+        db: &Database,
+        db_config: &db::Config,
+        list_json: &[u8],
+        meta_json: &[u8],
+        file: &[u8],
+    ) -> Result<()> {
+        let known = {
+            let conn = db.connection()?;
+            activity::known_files(&conn)?
+        };
+        if let Ok(refs) = serde_json::from_slice::<Vec<ActivityRef>>(list_json) {
+            let _ = filter_new_activities(refs, &known);
+        }
+        let _ = content_disposition_filename(&String::from_utf8_lossy(list_json));
+
+        let meta: IntervalsIcuActivity = serde_json::from_slice(meta_json)?;
+        if meta.is_virtual() {
+            return Ok(());
+        }
+        let Some(parsed) = activity::read(
+            Cursor::new(file.to_vec()),
+            activity::MediaType::Fit,
+            activity::Compression::None,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let mut properties = parsed.properties;
+        properties.extend(meta.properties());
+        let raw = RawActivity {
+            title: meta.name.clone(),
+            start_time: Some(meta.start_date),
+            tracks: parsed.tracks,
+            properties,
+            point_times: parsed.point_times,
+        };
+        let mut conn = db.connection()?;
+        activity::upsert_unique(&mut conn, "intervals_icu:fuzz", raw, db_config)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
