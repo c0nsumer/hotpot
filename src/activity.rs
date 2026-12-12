@@ -723,6 +723,46 @@ fn delete_tx(tx: &rusqlite::Transaction, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remove what is stored for the tracks of the multi-track file `file_key`
+/// beyond its first `keep` tracks. A file that is stored again with fewer
+/// tracks than it had would otherwise leave its old ones behind.
+pub fn delete_tracks_beyond(
+    conn: &mut rusqlite::Connection,
+    file_key: &str,
+    keep: usize,
+) -> Result<usize> {
+    let tx = write_transaction(conn)?;
+
+    // Track keys are `<file_key>#<n>`. '$' is the character after '#'.
+    let first = format!("{file_key}#");
+    let end = format!("{file_key}$");
+
+    let mut stale: Vec<String> = vec![];
+    for table in ["activities", "duplicate_activities"] {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT file FROM {table} WHERE file >= ? AND file < ?"
+        ))?;
+        let keys = stmt.query_map(params![first, end], |row| row.get::<_, String>(0))?;
+        for key in keys {
+            let key = key?;
+            if key[first.len()..].parse::<usize>().is_ok_and(|n| n > keep) {
+                stale.push(key);
+            }
+        }
+    }
+
+    for key in &stale {
+        delete_tx(&tx, key)?;
+        tx.execute(
+            "DELETE FROM duplicate_activities WHERE file = ?",
+            params![key],
+        )?;
+    }
+    tx.commit()?;
+
+    Ok(stale.len())
+}
+
 fn record_duplicate(
     tx: &rusqlite::Transaction,
     key: &str,
