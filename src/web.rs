@@ -66,6 +66,8 @@ pub struct AppState {
     pub intervals_icu: Option<IntervalsIcuAuth>,
     pub garmin: Option<GarminAuth>,
     pub config: Config,
+    /// Held by the one fetch which is running. See [`fetch_source`].
+    pub fetch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Config {
@@ -175,6 +177,7 @@ impl Config {
                 strava,
                 intervals_icu: IntervalsIcuAuth::from_env(),
                 garmin: GarminAuth::from_env(),
+                fetch_lock: Arc::default(),
                 db: Arc::new(db),
                 db_config: Arc::new(db_config),
             });
@@ -818,6 +821,12 @@ async fn fetch_source(
             format!("lookback must be at most {MAX_FETCH_LOOKBACK_DAYS} days"),
         );
     }
+
+    // One fetch at a time. A fetch decides what's new before it downloads
+    // anything, so two which run together both download everything, and both
+    // count it as theirs. The second to arrive waits here, and then finds
+    // what the first one stored.
+    let _running = state.fetch_lock.lock().await;
 
     match run_fetch(&state, &source, lookback_days).await {
         Some(Ok(FetchSummary { added, failed: 0 })) => {

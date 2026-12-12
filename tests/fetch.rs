@@ -1325,3 +1325,92 @@ fn fetch_endpoint_reports_failed_activities() {
     assert_eq!(server.get("/api/activity-count").text(), "4");
     assert!(server.is_running());
 }
+
+/// Fetches asked for at the same time run one after another, so that each
+/// activity is downloaded and counted once.
+#[test]
+fn concurrent_fetches_take_turns() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let garmin = garmin_mock(Garmin {
+        activities: (1..=6).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(|_| {
+            std::thread::sleep(Duration::from_millis(150));
+            None
+        }),
+    });
+    // The same recordings as Garmin's 1 to 3, and one more.
+    let icu = icu_mock(Icu {
+        activities: (1..=3)
+            .chain([300])
+            .map(|n| icu_activity(&format!("i{n}"), "Ride"))
+            .collect(),
+        file: Box::new(|_| {
+            std::thread::sleep(Duration::from_millis(150));
+            None
+        }),
+    });
+    let garmin_url = garmin.url();
+    let icu_url = format!("{}/api/v1", icu.url());
+    let server = Server::start(
+        &db,
+        &["serve", "--fetch"],
+        &[
+            ("GARMIN_API_KEY", GARMIN_KEY),
+            ("HOTPOT_GARMIN_URL", &garmin_url),
+            ("INTERVALS_ICU_API_KEY", ICU_KEY),
+            ("HOTPOT_INTERVALS_ICU_URL", &icu_url),
+        ],
+    )
+    .unwrap();
+
+    let addr = server.addr;
+    let fetches: Vec<_> = [
+        "garmin",
+        "garmin",
+        "intervals.icu",
+        "garmin",
+        "intervals.icu",
+    ]
+    .into_iter()
+    .map(|source| {
+        std::thread::spawn(move || {
+            let res = http(
+                addr,
+                "POST",
+                &format!("/fetch/{source}"),
+                &[],
+                b"",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            assert_eq!(res.status, 200, "{}", res.text());
+            let count: usize = res.text().split(' ').nth(1).unwrap().parse().unwrap();
+            count
+        })
+    })
+    .collect();
+
+    // The rest of the server doesn't wait for them.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.get("/api/activity-count").status, 200);
+
+    let ingested: usize = fetches.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(ingested, 7);
+    assert_eq!(stored_files(&db).len(), 7);
+    assert_eq!(duplicate_files(&db).len(), 3);
+
+    // Nothing was downloaded twice.
+    let mut files = downloads(&garmin);
+    files.extend(
+        icu.requests()
+            .iter()
+            .filter(|r| r.path().ends_with("/file"))
+            .map(|r| r.path().to_string()),
+    );
+    assert_eq!(files.len(), 10, "{files:?}");
+    files.sort();
+    files.dedup();
+    assert_eq!(files.len(), 10);
+}
