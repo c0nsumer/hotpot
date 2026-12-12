@@ -366,6 +366,12 @@ pub fn export_pmtiles(
         bail!(NOTHING_TO_EXPORT);
     }
 
+    // The archive is renamed into place once it's complete. Find out now,
+    // not after every tile is rendered, that this can't work.
+    if path.is_dir() {
+        bail!("output path is a directory: {}", path.display());
+    }
+
     tracing::info!(?path, tiles = tiles.len(), "starting PMTiles export");
 
     // Write beside the output and rename when done, so that a failed export

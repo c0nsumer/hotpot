@@ -488,6 +488,16 @@ fn test_export_pmtiles_invalid_options() {
     // And a good export replaces it.
     build_subcommand(&db_path, "export", &[output]).success();
     assert_ne!(fs::read(&output_file).unwrap(), b"an earlier export");
+
+    // A directory can't be replaced by the archive. That is refused before
+    // anything is rendered, not when the finished archive is moved there.
+    let dir = temp_dir.path().join("a-directory");
+    fs::create_dir(&dir).unwrap();
+    let result = build_subcommand(&db_path, "export", &[dir.to_str().unwrap()]).failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("output path is a directory"), "{stderr}");
+    assert!(!stderr.contains("starting PMTiles export"), "{stderr}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
 
 #[test]
