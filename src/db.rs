@@ -192,6 +192,11 @@ impl Database {
             );
         }
 
+        // Open one connection by hand first. If the pool is asked to open a
+        // database that can't be opened, it keeps retrying for 30 seconds
+        // before it gives up.
+        Self::check_connection(&manager)?;
+
         let pool = r2d2::Pool::new(manager)?;
         let mut conn = pool.get()?;
 
@@ -206,6 +211,16 @@ impl Database {
         config.save(&mut conn)?;
 
         Ok(Database { pool })
+    }
+
+    fn check_connection(manager: &SqliteConnectionManager) -> Result<()> {
+        use r2d2::ManageConnection;
+
+        let conn = manager.connect()?;
+        // Opening is lazy, so read something to find out now whether this is
+        // a database at all.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// Open an existing database, fail if it doesn't exist
@@ -1362,5 +1377,27 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         assert!(db.load_config().unwrap().near_duplicates);
+    }
+
+    #[test]
+    fn test_unopenable_database_fails_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let not_a_database = dir.path().join("garbage.sqlite3");
+        std::fs::write(&not_a_database, vec![0xAB; 8192]).unwrap();
+
+        let paths = [
+            dir.path().join("missing").join("test.sqlite3"),
+            dir.path().to_path_buf(),
+            not_a_database,
+        ];
+        for path in paths {
+            let started = std::time::Instant::now();
+            assert!(Database::new(&path).is_err(), "{}", path.display());
+
+            // The connection pool's own timeout is 30 seconds.
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 10, "{}: {elapsed:?}", path.display());
+        }
     }
 }
