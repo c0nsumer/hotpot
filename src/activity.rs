@@ -792,7 +792,7 @@ fn upsert_tx(
             name,
             activity.title,
             // Stored as TEXT and filtered lexically, so offsets must be uniform.
-            activity.start_time.map(|t| t.to_offset(UtcOffset::UTC)),
+            utc_start_time(activity.start_time),
             serde_json::to_string(&activity.properties)?,
             OffsetDateTime::now_utc(),
             content_hash,
@@ -834,6 +834,18 @@ fn upsert_tx(
     drop(insert_tile);
 
     Ok(activity_id)
+}
+
+/// A start time as it's stored: in UTC, or not at all if it can't be written
+/// as a four digit year there.
+///
+/// A time near either end of the range (`9999-12-31T23:59:59-01:00`,
+/// `0000-01-01T00:00:00+01:00`) is a valid time in its own offset but not in
+/// UTC. `OffsetDateTime::to_offset` panics on the first, and the second is
+/// stored but can't be formatted when it's read back.
+fn utc_start_time(time: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+    time.and_then(|t| t.checked_to_offset(UtcOffset::UTC))
+        .filter(|t| (0..=9999).contains(&t.year()))
 }
 
 pub struct PropertySource {
@@ -1499,6 +1511,42 @@ mod tests {
             .unwrap();
         assert!(rows > 0);
         assert_eq!(short, 0, "{short} of {rows} rows have < 2 points");
+    }
+
+    #[test]
+    fn test_upsert_drops_start_time_out_of_range_in_utc() {
+        use time::format_description::well_known::Rfc3339;
+
+        let db = Database::memory().unwrap();
+        let mut conn = db.connection().unwrap();
+
+        // Each of these is a valid time as written. The first two aren't
+        // once they're in UTC: year 10000, and the year before year 0.
+        for (key, time, kept) in [
+            ("late.gpx", "9999-12-31T23:59:59-01:00", false),
+            ("early.gpx", "0000-01-01T00:00:00+01:00", false),
+            ("fine.gpx", "2020-06-01T12:00:00+02:00", true),
+        ] {
+            let mut activity = test_activity(vec![(13.40, 52.52), (13.41, 52.53)]);
+            activity.start_time = Some(OffsetDateTime::parse(time, &Rfc3339).unwrap());
+            upsert(&mut conn, key, activity, &db::Config::default()).unwrap();
+
+            let stored: Option<OffsetDateTime> = conn
+                .query_row(
+                    "SELECT start_time FROM activities WHERE file = ?",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored.is_some(), kept, "{time}");
+        }
+
+        // And everything stored can be listed.
+        let info = db.activity_info(&db::ActivityFilter::default()).unwrap();
+        assert_eq!(info.len(), 3);
+        for activity in info {
+            serde_json::to_string(&activity).unwrap();
+        }
     }
 
     fn tcx_with_time(time: &str) -> Vec<u8> {
