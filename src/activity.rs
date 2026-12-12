@@ -763,6 +763,23 @@ pub fn delete_tracks_beyond(
     Ok(stale.len())
 }
 
+/// Remove what is stored under each of `keys`: the activity, or the note
+/// that it was a duplicate of another. For tracks which a file had when it
+/// was last stored, and which have nothing in them now.
+pub fn delete_keys(conn: &mut rusqlite::Connection, keys: &[String]) -> Result<()> {
+    let tx = write_transaction(conn)?;
+    for key in keys {
+        delete_tx(&tx, key)?;
+        tx.execute(
+            "DELETE FROM duplicate_activities WHERE file = ?",
+            params![key],
+        )?;
+    }
+    tx.commit()?;
+
+    Ok(())
+}
+
 fn record_duplicate(
     tx: &rusqlite::Transaction,
     key: &str,

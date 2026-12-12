@@ -366,11 +366,24 @@ pub fn export_pmtiles(
         bail!(NOTHING_TO_EXPORT);
     }
 
+    // The archive is renamed into place once it's complete. Find out now,
+    // not after every tile is rendered, that this can't work.
+    if path.is_dir() {
+        bail!("output path is a directory: {}", path.display());
+    }
+
     tracing::info!(?path, tiles = tiles.len(), "starting PMTiles export");
 
     // Write beside the output and rename when done, so that a failed export
-    // leaves an existing archive at `path` as it was.
-    let partial = partial_path(path);
+    // leaves an existing archive at `path` as it was. A rename onto a
+    // symlink would replace the link, so follow it to the file it names.
+    let target = match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+        }
+        _ => path.to_owned(),
+    };
+    let partial = partial_path(&target);
     let file = File::options()
         .read(true)
         .write(true)
@@ -387,7 +400,8 @@ pub fn export_pmtiles(
             Ok(summary)
         })
         .and_then(|summary| {
-            std::fs::rename(&partial, path).with_context(|| format!("failed to write {path:?}"))?;
+            std::fs::rename(&partial, &target)
+                .with_context(|| format!("failed to write {target:?}"))?;
             Ok(summary)
         });
 

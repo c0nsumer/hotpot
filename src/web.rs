@@ -710,11 +710,16 @@ async fn upload_activity(
         let mut duplicates = 0;
         let mut tracks = 0;
         let mut read_whole_file = true;
+        // Keys of the tracks with nothing in them to store
+        let mut empty = vec![];
         for (index, activity) in activity::read_all(reader, media_type, comp, false).enumerate() {
             tracks = index + 1;
             let activity = match activity {
                 Ok(Some(activity)) => activity,
-                Ok(None) => continue,
+                Ok(None) => {
+                    empty.push(activity::track_key(&file_key, index));
+                    continue;
+                }
                 Err(err) => {
                     tracing::error!(track = index + 1, "failed to read activity: {:?}", err);
                     read_whole_file = false;
@@ -750,12 +755,15 @@ async fn upload_activity(
 
         // The same name again replaces what was there. If the file now has
         // fewer tracks, the tracks it no longer has go too. (Not after a read
-        // error: then how many tracks the file has isn't known.)
-        if read_whole_file
-            && let Err(err) = db
-                .connection()
-                .and_then(|mut conn| activity::delete_tracks_beyond(&mut conn, &file_key, tracks))
-        {
+        // error: then how many tracks the file has isn't known.) So does
+        // what was stored for a track which is still there but is empty now.
+        if let Err(err) = db.connection().and_then(|mut conn| {
+            activity::delete_keys(&mut conn, &empty)?;
+            if read_whole_file {
+                activity::delete_tracks_beyond(&mut conn, &file_key, tracks)?;
+            }
+            Ok(())
+        }) {
             tracing::error!("failed to remove old tracks: {:?}", err);
             return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
         }
@@ -1368,6 +1376,56 @@ mod tests {
             ["upload:a.gpx", "upload:a.gpx.gpx", "upload:a.gpx.gpx#2"]
         );
         assert_eq!(tile_rows(), 0, "no tile rows left without an activity");
+    }
+
+    #[tokio::test]
+    async fn test_upload_with_an_emptied_track_removes_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+        let router = upload_router(Database::new(&path).unwrap());
+        let db = Database::open(&path).unwrap();
+
+        let files = || -> Vec<String> {
+            let conn = db.connection().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT file FROM activities ORDER BY file")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        upload(&router, "a.gpx", &gpx(&[1, 2, 3])).await;
+        assert_eq!(
+            files(),
+            ["upload:a.gpx", "upload:a.gpx#2", "upload:a.gpx#3"]
+        );
+
+        // The same three tracks, but the first two have no points now. The
+        // file has nothing for those keys any more, so neither does the
+        // database. Track 3 keeps its key.
+        let third = gpx(&[3]);
+        let emptied = third.replacen(
+            "<gpx>",
+            "<gpx><trk><trkseg></trkseg></trk><trk><trkseg></trkseg></trk>",
+            1,
+        );
+        let (status, _) = upload(&router, "a.gpx", &emptied).await;
+        assert_eq!(status, StatusCode::OK, "{emptied}");
+        assert_eq!(files(), ["upload:a.gpx#3"]);
+
+        let orphans: usize = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM activity_tiles \
+                 WHERE activity_id NOT IN (SELECT id FROM activities)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0, "no tile rows left without an activity");
     }
 
     #[tokio::test]
