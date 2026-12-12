@@ -373,22 +373,25 @@
             .watch(["$layers", "size"], () => updateMapLayers())
             .watch(["$queryString"], async ({ $queryString }) => {
                 const { div } = createElement;
+                const request = ++countRequest;
                 const { count, warnings } = await fetch(
                     `/api/activity-count?${$queryString}`,
                 )
                     .then(async (res) => [res.status, await res.text()])
-                    .catch((err) => [500, err.toString()])
+                    .catch(() => [0, "Couldn't reach the server."])
                     .then(([status, text]) =>
                         status === 200
                             ? { count: text, warnings: null }
-                            : { count: null, warnings: text },
+                            : { count: null, warnings: text || `The server returned an error (${status}).` },
                     );
 
-                if (count != null) {
-                    document
-                        .querySelectorAll(".activity-count")
-                        .forEach((el) => (el.innerText = count));
-                }
+                // A slow reply for an older filter, or for another layer
+                if (request !== countRequest) return;
+
+                // Without a count, don't leave the last one looking current
+                document
+                    .querySelectorAll(".activity-count")
+                    .forEach((el) => (el.innerText = count ?? "• • •"));
 
                 warnings != null
                     ? nodes.warnings.replaceChildren(div({}, warnings))
@@ -429,6 +432,8 @@
             center: [0, 0],
             hash: "map",
         });
+
+        let countRequest = 0;
 
         const layerInputKeys = ["after", "before", "filter"];
         const layerInput = (key) => document.getElementById(key);
