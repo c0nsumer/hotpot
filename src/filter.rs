@@ -246,6 +246,9 @@ impl<'a> FilterParser<'a> {
     fn read_key(&mut self) -> Result<String> {
         self.skip_whitespace();
         match self.read_value()? {
+            // SQLite has no path for a property with an empty name, so
+            // `properties ->> ''` fails the whole query.
+            Value::String(s) if s.is_empty() => anyhow::bail!("empty key"),
             Value::String(s) => Ok(s),
             x => anyhow::bail!("expected key, got {:?}", x),
         }
@@ -457,6 +460,11 @@ mod tests {
             "k in []",
             "k in [1 2]",
             "x=y&&",
+            // An empty key can't be looked up
+            "\"\" = 1",
+            "'' in [1]",
+            "has? ''",
+            "'' like 'a%'",
             // Non-ASCII numerics are not numbers
             "x > ½",
             "x > 1½",
