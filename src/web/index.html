@@ -620,13 +620,17 @@
 
         nodes.tileUrl.addEventListener("click", async () => {
             const url = externalTileUrl("{z}", options.$queryString);
-            if (navigator.share) {
-                await navigator.share({ url });
-            } else if (navigator.clipboard) {
-                await navigator.clipboard.writeText(url);
-            } else {
-                // No clipboard access on plain http, other than localhost.
-                window.prompt("Tile URL", url);
+            try {
+                if (navigator.share) {
+                    await navigator.share({ url });
+                } else {
+                    // No clipboard access on plain http, other than localhost.
+                    await navigator.clipboard.writeText(url);
+                }
+            } catch (err) {
+                // AbortError is the share sheet being dismissed. Anything
+                // else is the browser refusing, so show the URL to copy.
+                if (err.name !== "AbortError") window.prompt("Tile URL", url);
                 return;
             }
 
@@ -827,7 +831,13 @@
         });
 
         nodes.copyGradient.addEventListener("click", async () => {
-            await navigator.clipboard.writeText(options.$stops);
+            try {
+                await navigator.clipboard.writeText(options.$stops);
+            } catch {
+                // No clipboard access (plain http, or permission denied)
+                window.prompt("Gradient", options.$stops);
+                return;
+            }
             nodes.copyGradient.classList.add("--copied");
             setTimeout(() => nodes.copyGradient.classList.remove("--copied"), 1500);
         });
