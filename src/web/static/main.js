@@ -201,7 +201,11 @@ function createUploadModal(onAdded) {
       type: "file",
       multiple: true,
       style: { display: "none" },
-      change: (ev) => uploader.enqueueAll(ev.target.files),
+      change: (ev) => {
+        uploader.enqueueAll(ev.target.files);
+        // Without this, choosing the same file again is no change
+        ev.target.value = "";
+      },
     }),
     label({ for: "__file-input", role: "button", tabindex: 0 }, [
       progressBar,
