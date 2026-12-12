@@ -541,11 +541,22 @@ pub fn upsert(
     config: &db::Config,
 ) -> Result<i64> {
     let identity = Identity::of(&activity);
-    let tx = conn.transaction()?;
+    let tx = write_transaction(conn)?;
     let activity_id = upsert_tx(&tx, name, activity, identity, config)?;
     tx.commit()?;
 
     Ok(activity_id)
+}
+
+/// Start a transaction which holds the write lock from its first statement.
+///
+/// A plain (deferred) transaction which reads before it writes, as the
+/// duplicate lookup does, only asks for the write lock at its first write. If
+/// another connection has written in the meantime, SQLite fails it there and
+/// then with "database is locked", without waiting out the busy timeout. Two
+/// uploads at the same moment were enough for that.
+fn write_transaction(conn: &mut rusqlite::Connection) -> Result<rusqlite::Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 
 /// What became of an activity given to [`upsert_unique`].
@@ -592,7 +603,7 @@ fn upsert_unique_with(
     prefer_new: impl Fn(&str) -> bool,
 ) -> Result<Upserted> {
     let identity = Identity::of(&activity);
-    let tx = conn.transaction()?;
+    let tx = write_transaction(conn)?;
 
     let existing = find_duplicate(&tx, name, &identity, config)?;
 
@@ -2268,6 +2279,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hash(&conn, "c"), None);
+    }
+
+    #[test]
+    fn test_upsert_unique_from_many_connections_at_once() {
+        let (_dir, db) = file_db();
+
+        // The same activity under eight names, each from its own connection
+        // and all at the same moment, several times over.
+        for round in 0..10 {
+            let barrier = std::sync::Barrier::new(8);
+            let results: Vec<Result<Upserted>> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..8)
+                    .map(|i| {
+                        let (db, barrier) = (&db, &barrier);
+                        scope.spawn(move || {
+                            let mut conn = db.connection()?;
+                            barrier.wait();
+                            upsert_unique(
+                                &mut conn,
+                                &format!("upload:{round}-{i}.gpx"),
+                                test_activity(line(round)),
+                                &db::Config::default(),
+                            )
+                        })
+                    })
+                    .collect();
+                writers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+
+            let mut stored = 0;
+            for result in results {
+                match result.expect("no writer should fail") {
+                    Upserted::Stored(_) => stored += 1,
+                    Upserted::Duplicate { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(stored, 1, "round {round}");
+        }
+
+        assert_eq!(stored_files(&db).len(), 10);
+        assert_eq!(stored_duplicates(&db).len(), 70);
     }
 
     #[test]
