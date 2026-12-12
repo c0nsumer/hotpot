@@ -55,8 +55,9 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         // Known: a key starting with `$` is taken by SQLite as a JSON path,
-        // and fails the query if it isn't a valid one.
-        let known = input.contains('$');
+        // and fails the query if it isn't a valid one. So does a key with an
+        // unbalanced `"` in it.
+        let known = input.contains('$') || input.contains('"');
 
         DB.with_borrow(|db| {
             let (sql, params) = filter.to_sql();

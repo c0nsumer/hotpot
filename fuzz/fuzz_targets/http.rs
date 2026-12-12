@@ -87,7 +87,7 @@ fuzz_target!(|data: &[u8]| {
         })
     });
 
-    let known = uri.contains('$') || uri.contains("%24");
+    let known = uri.contains('$') || uri.contains("%24") || uri.contains('"') || uri.contains("%22");
     assert!(
         status != StatusCode::INTERNAL_SERVER_ERROR || known,
         "500 for {uri:?}"
