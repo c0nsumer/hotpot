@@ -36,7 +36,7 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></svg>
                     <span class="panel-title">Settings</span>
                 </button>
-                <span id="help-modal-link" class="modal-link">Help</span>
+                <span id="help-modal-link" class="modal-link" role="button" tabindex="0">Help</span>
             </div>
 
             <div class="panel-body" id="settings-body" inert>
@@ -47,17 +47,17 @@
                             <div class="form-row" id="layers-row">
                                 <label>Layers</label>
                                 <div class="layer-list" id="layer-list"></div>
-                                <span class="modal-link" id="add-layer">Add layer</span>
+                                <span class="modal-link" id="add-layer" role="button" tabindex="0">Add layer</span>
                             </div>
 
                             <div class="form-row">
                                 <label for="after">Start Date</label>
-                                <input key="after" type="date" name="after" id="after" />
+                                <input key="after" type="date" name="after" id="after" max="9999-12-31" />
                             </div>
 
                             <div class="form-row">
                                 <label for="before">End Date</label>
-                                <input key="before" type="date" name="before" id="before" />
+                                <input key="before" type="date" name="before" id="before" max="9999-12-31" />
                             </div>
 
                             <div class="form-row --top">
@@ -67,8 +67,8 @@
                                 <div class="activity-count-row">
                                     <span><span class="activity-count" id="activity-count">• • •</span> activities</span>
                                     <div class="activity-links">
-                                        <span class="modal-link" id="filter-modal-link">Builder</span>
-                                        <span class="modal-link" id="property-modal-link">Properties</span>
+                                        <span class="modal-link" id="filter-modal-link" role="button" tabindex="0">Builder</span>
+                                        <span class="modal-link" id="property-modal-link" role="button" tabindex="0">Properties</span>
                                     </div>
                                 </div>
                             </div>
@@ -91,7 +91,7 @@
                             </div>
 
                             <div class="form-row">
-                                <label for="basemap">Base Map</label>
+                                <label for="basemap-select">Base Map</label>
                                 <select name="basemap" id="basemap-select">
                                     <optgroup label="Dark" data-theme="dark">
                                         <option value="dark" selected>Dark</option>
@@ -110,7 +110,7 @@
                             </div>
 
                             <div class="form-row" id="raster-url-input" style="display: none">
-                                <label for="rasterUrl">Raster URL</label>
+                                <label for="raster-url">Raster URL</label>
                                 <input key="rasterUrl" name="rasterUrl" id="raster-url" x-debounce
                                     placeholder="https://tile.example.com/{z}/{x}/{y}.png" />
                             </div>
@@ -133,20 +133,20 @@
                             </div>
 
                             <div class="form-row">
-                                <label for="size">Tile Size</label>
-                                <select key="size" name="size">
+                                <label for="tile-size">Tile Size</label>
+                                <select key="size" name="size" id="tile-size">
                                     <option value="256">256px</option>
                                     <option value="512" selected>512px</option>
                                 </select>
                             </div>
                             <div class="form-row">
                                 <label>Tile URL</label>
-                                <div id="tile-url" title="Click to copy">• • •</div>
+                                <div id="tile-url" title="Click to copy" role="button" tabindex="0">• • •</div>
                             </div>
                             <div class="form-row">
                                 <label>Open in</label>
                                 <div class="editor-links">
-                                    <span class="modal-link" id="open-josm">JOSM</span>
+                                    <span class="modal-link" id="open-josm" role="button" tabindex="0">JOSM</span>
                                     <a class="modal-link" id="open-id" target="_blank" rel="noopener">iD</a>
                                 </div>
                             </div>
@@ -199,8 +199,11 @@
             const parts = window.location.hash.slice(1).split("&");
             const params = {};
             for (const part of parts) {
-                const [key, value] = part.split('=');
-                if (key === "map" || !value) continue;
+                // A hand-typed value may have its own "=" in it
+                const split = part.indexOf("=");
+                const key = part.slice(0, split);
+                const value = part.slice(split + 1);
+                if (split === -1 || key === "map" || !value) continue;
                 try {
                     params[key] = decodeURIComponent(value);
                 } catch {
@@ -223,20 +226,25 @@
                     .map(([k, v]) => `${k}=${encodeURIComponent(v)}`),
             );
             window.history.replaceState(null, "", "#" + parts.join("&"));
+            hashWritten = JSON.stringify(getUrlHashParameters());
         }
+
+        // The page writes the hash without a "hashchange" event, so one
+        // means the address was edited or a bookmark was opened in this
+        // tab. Load what it asks for. MapLibre follows the map position by
+        // itself.
+        let hashWritten = null;
+        window.addEventListener("hashchange", () => {
+            if (JSON.stringify(getUrlHashParameters()) !== hashWritten) {
+                window.location.reload();
+            }
+        });
 
         // Used until a basemap or gradient is picked, so the map follows the theme
         const themeDefaults = {
             dark: { basemap: "dark", color: "orange" },
             light: { basemap: "positron", color: "rust" },
         };
-
-        const map = new maplibregl.Map({
-            container: "map",
-            style: `https://tiles.openfreemap.org/styles/${themeDefaults[currentTheme()].basemap}`,
-            center: [0, 0],
-            hash: "map",
-        });
 
         const nodes = {
             copyGradient: document.getElementById("copy-gradient"),
@@ -330,6 +338,8 @@
                     case "none-white":
                         return mapStyleWhite;
                     case "raster":
+                        // No URL typed in yet
+                        if (!$rasterUrl) return { version: 8, sources: {}, layers: [] };
                         return {
                             version: 8,
                             sources: {
@@ -370,31 +380,13 @@
                 nodes.rasterUrl.style.display = display;
                 nodes.basemapNameRow.style.display = display;
             })
-            .watch(["$styleUrl"], ({ $styleUrl }) => map.setStyle($styleUrl))
-            .watch(["$layers", "size"], () => updateMapLayers())
-            .watch(["$queryString"], async ({ $queryString }) => {
-                const { div } = createElement;
-                const { count, warnings } = await fetch(
-                    `/api/activity-count?${$queryString}`,
-                )
-                    .then(async (res) => [res.status, await res.text()])
-                    .catch((err) => [500, err.toString()])
-                    .then(([status, text]) =>
-                        status === 200
-                            ? { count: text, warnings: null }
-                            : { count: null, warnings: text },
-                    );
-
-                if (count != null) {
-                    document
-                        .querySelectorAll(".activity-count")
-                        .forEach((el) => (el.innerText = count));
-                }
-
-                warnings != null
-                    ? nodes.warnings.replaceChildren(div({}, warnings))
-                    : nodes.warnings.replaceChildren();
+            .watch(["$styleUrl"], ({ $styleUrl }) => {
+                // The map is created with the first style
+                if (styleFromOptions) map.setStyle($styleUrl);
+                styleFromOptions = true;
             })
+            .watch(["$layers", "size"], () => updateMapLayers())
+            .watch(["$queryString"], ({ $queryString }) => updateActivityCount($queryString))
             .watch(["$tileUrl"], ({ $tileUrl }) => {
                 nodes.tileUrl.innerText = `${$tileUrl}`;
             })
@@ -423,17 +415,70 @@
                 ]);
             });
 
+        // MapLibre throws on a position in the hash with a latitude it
+        // can't use, which would stop the page here. Take such a position
+        // out of the hash first.
+        const mapPosition = window.location.hash
+            .slice(1)
+            .split("&")
+            .find((p) => p.startsWith("map="));
+        if (mapPosition && !(Math.abs(mapPosition.split("/")[1]) <= 90)) {
+            window.history.replaceState(
+                null,
+                "",
+                window.location.hash.replace(mapPosition, "").replace("#&", "#"),
+            );
+        }
+
+        let styleFromOptions = false;
+        const map = new maplibregl.Map({
+            container: "map",
+            style: options.$styleUrl,
+            center: [0, 0],
+            hash: "map",
+        });
+
+        let countRequest = 0;
+        async function updateActivityCount($queryString) {
+            const { div } = createElement;
+            const request = ++countRequest;
+            const { count, warnings } = await fetch(
+                `/api/activity-count?${$queryString}`,
+            )
+                .then(async (res) => [res.status, await res.text()])
+                .catch(() => [0, "Couldn't reach the server."])
+                .then(([status, text]) =>
+                    status === 200
+                        ? { count: text, warnings: null }
+                        : { count: null, warnings: text || `The server returned an error (${status}).` },
+                );
+
+            // A slow reply for an older filter, or for another layer
+            if (request !== countRequest) return;
+
+            // Without a count, don't leave the last one looking current
+            document
+                .querySelectorAll(".activity-count")
+                .forEach((el) => (el.innerText = count ?? "• • •"));
+
+            warnings != null
+                ? nodes.warnings.replaceChildren(div({}, warnings))
+                : nodes.warnings.replaceChildren();
+        }
+
         const layerInputKeys = ["after", "before", "filter"];
         const layerInput = (key) => document.getElementById(key);
 
         function updateLayer(props) {
+            commitLayerInputs();
             options.layers = options.layers.map((layer, i) =>
                 i === options.selected ? { ...layer, ...props } : layer,
             );
         }
 
         // Typing in the filter box is applied after a delay. Apply it now,
-        // before the form moves on to another layer.
+        // before the form moves on to another layer, or another change to
+        // the layers puts the old text back in the box.
         let layerInputPending = false;
         function commitLayerInputs() {
             if (!layerInputPending) return;
@@ -462,10 +507,15 @@
             options.selected = options.layers.length - 1;
         }
 
+        // Set until the layer list is next drawn
+        let layerRemoved = false;
         function removeSelectedLayer() {
             const index = options.selected;
             const layers = options.layers.filter((_layer, i) => i !== index);
             if (layers.length === 0) return;
+            // Text still being typed belongs to the layer that's going away
+            layerInputPending = false;
+            layerRemoved = true;
             // One layer has no control to show it again
             if (layers.length === 1) layers[0] = { ...layers[0], hidden: false };
 
@@ -474,6 +524,7 @@
         }
 
         function toggleLayer(index) {
+            commitLayerInputs();
             options.layers = options.layers.map((layer, i) =>
                 i === index ? { ...layer, hidden: !layer.hidden } : layer,
             );
@@ -526,25 +577,42 @@
                         );
                         toggle.dataset.layerControl = `toggle-${i}`;
 
-                        return div({ class: classes.join(" ").trim() }, [
-                            nameButton,
+                        const remove =
                             i === selected
                                 ? iconButton("Remove layer", TRASH_ICON, () => removeSelectedLayer())
-                                : null,
-                            toggle,
-                        ]);
+                                : null;
+                        if (remove) remove.dataset.layerControl = "remove";
+
+                        return div({ class: classes.join(" ").trim() }, [nameButton, remove, toggle]);
                     })
                     .reverse(),
             );
 
-            if (focused) {
+            // The list was rebuilt, so put focus back. The trash button
+            // goes away with its layer: focus moves to the layer selected
+            // next, or to "Add layer" when the list is gone.
+            if (focused === "remove" && layerRemoved) {
+                (nodes.layerList.querySelector(`[data-layer-control="name-${selected}"]`) ?? nodes.addLayer).focus();
+            } else if (focused) {
                 nodes.layerList
                     .querySelector(`[data-layer-control="${focused}"]`)
                     ?.focus();
             }
+            layerRemoved = false;
         }
 
-        nodes.addLayer.addEventListener("click", () => createAddLayerModal(addLayer));
+        // The dialog waits on the server before it opens, so a second click
+        // in that time would open another
+        let addLayerOpening = false;
+        nodes.addLayer.addEventListener("click", async () => {
+            if (addLayerOpening) return;
+            addLayerOpening = true;
+            try {
+                await createAddLayerModal(addLayer);
+            } finally {
+                addLayerOpening = false;
+            }
+        });
         nodes.filterBuilder.addEventListener("click", () => {
             commitLayerInputs();
             createFilterModal(
@@ -583,13 +651,17 @@
 
         nodes.tileUrl.addEventListener("click", async () => {
             const url = externalTileUrl("{z}", options.$queryString);
-            if (navigator.share) {
-                await navigator.share({ url });
-            } else if (navigator.clipboard) {
-                await navigator.clipboard.writeText(url);
-            } else {
-                // No clipboard access on plain http, other than localhost.
-                window.prompt("Tile URL", url);
+            try {
+                if (navigator.share) {
+                    await navigator.share({ url });
+                } else {
+                    // No clipboard access on plain http, other than localhost.
+                    await navigator.clipboard.writeText(url);
+                }
+            } catch (err) {
+                // AbortError is the share sheet being dismissed. Anything
+                // else is the browser refusing, so show the URL to copy.
+                if (err.name !== "AbortError") window.prompt("Tile URL", url);
                 return;
             }
 
@@ -648,7 +720,21 @@
                       : "");
         }
 
+        // Another tab saved, renamed, or deleted a basemap
+        function reloadSavedBasemaps() {
+            savedBasemaps.load();
+            if (savedName != null && !savedBasemaps.get(savedName)) savedName = null;
+        }
+
+        window.addEventListener("storage", (ev) => {
+            if (ev.key !== null && ev.key !== SavedBasemaps.STORAGE_KEY) return;
+            reloadSavedBasemaps();
+            updateBasemapSelect();
+            updateBasemapStatus();
+        });
+
         function saveBasemap() {
+            reloadSavedBasemaps();
             const basemap = {
                 name: nodes.basemapName.value.trim(),
                 url: nodes.rasterUrlInput.value.trim(),
@@ -656,7 +742,9 @@
             const error = savedBasemaps.validate(basemap, savedName);
             if (error != null) return updateBasemapStatus(error);
 
-            savedBasemaps.save(basemap, savedName);
+            if (!savedBasemaps.save(basemap, savedName)) {
+                return updateBasemapStatus("Couldn't save. This browser's storage is full or turned off.");
+            }
             savedName = basemap.name;
             nodes.basemapName.value = basemap.name;
             nodes.rasterUrlInput.value = basemap.url;
@@ -761,7 +849,9 @@
         nodes.saveBasemap.addEventListener("click", () => saveBasemap());
         nodes.deleteBasemap.addEventListener("click", () => {
             // The name and URL stay in the form, so saving again undoes this.
-            savedBasemaps.remove(savedName);
+            const name = savedName;
+            reloadSavedBasemaps();
+            savedBasemaps.remove(name);
             savedName = null;
             updateBasemapSelect();
             updateBasemapStatus();
@@ -790,7 +880,13 @@
         });
 
         nodes.copyGradient.addEventListener("click", async () => {
-            await navigator.clipboard.writeText(options.$stops);
+            try {
+                await navigator.clipboard.writeText(options.$stops);
+            } catch {
+                // No clipboard access (plain http, or permission denied)
+                window.prompt("Gradient", options.$stops);
+                return;
+            }
             nodes.copyGradient.classList.add("--copied");
             setTimeout(() => nodes.copyGradient.classList.remove("--copied"), 1500);
         });
@@ -832,16 +928,28 @@
         // What each heatmap source on the map was last made from
         const heatmapSources = new Map();
 
+        // Counts uploads that added activities. The heatmap and the
+        // activity count are fetched again after each.
+        let activitiesVersion = 0;
+        function activitiesAdded() {
+            activitiesVersion++;
+            updateMapLayers();
+            updateActivityCount(options.$queryString);
+        }
+
         // Make the map's heatmap layers match `options.$layers`: one raster
         // layer each, named `hotpot-0` and up from the bottom.
         function updateHeatmapLayers() {
             const layers = options.$layers;
+            // After an upload the tile URLs get a parameter the server
+            // ignores, so the browser doesn't answer from its cache
+            const tileVersion = activitiesVersion ? `&v=${activitiesVersion}` : "";
 
             // From the top down, so the layer to insert below already exists
             for (let i = MAX_LAYERS - 1; i >= 0; i--) {
                 const id = `hotpot-${i}`;
                 const layer = layers[i];
-                const made = layer ? `${options.size} ${layer.tileUrl}` : null;
+                const made = layer ? `${options.size} ${activitiesVersion} ${layer.tileUrl}` : null;
 
                 if (map.getSource(id) && heatmapSources.get(id) !== made) {
                     map.removeLayer(id);
@@ -855,7 +963,7 @@
                     );
                     map.addSource(id, {
                         type: "raster",
-                        tiles: [layer.tileUrl],
+                        tiles: [layer.tileUrl + tileVersion],
                         tileSize: +options.size,
                         minzoom: 0,
                         maxzoom: globalThis.MAX_ZOOM,
@@ -879,10 +987,23 @@
 
         // Changing the basemap drops these layers along with the old style
         map.on("styledata", () => updateMapLayers());
+
+        // A basemap style that can't be fetched (eg: its provider is down,
+        // or this machine is offline) would leave the map with no style,
+        // and so nowhere to draw the heatmap. Draw it on a plain
+        // background instead.
+        let styleLoaded = null;
+        map.on("style.load", () => (styleLoaded = options.$styleUrl));
+        map.on("error", (ev) => {
+            const style = options.$styleUrl;
+            if (typeof style !== "string" || styleLoaded === style || ev.sourceId) return;
+            styleLoaded = style;
+            map.setStyle(currentTheme() === "dark" ? mapStyleBlack : mapStyleWhite);
+        });
         map.addControl(new maplibregl.NavigationControl());
 
         globalThis.UPLOADS_ENABLED &&
-            map.addControl(new UploadButton(), "top-right");
+            map.addControl(new UploadButton(activitiesAdded), "top-right");
 
         globalThis.RENDER_ENABLED &&
             map.addControl(new ExportButton(options), "top-right");

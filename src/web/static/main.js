@@ -99,6 +99,15 @@ const livewire = (props) => {
   });
 };
 
+// Text that acts as a button (`role="button"`) takes Enter and Space the
+// way a <button> does
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  if (ev.target.getAttribute?.("role") !== "button") return;
+  ev.preventDefault();
+  ev.target.click();
+});
+
 function _createElement(tag, attrs, children) {
   attrs = attrs || {};
   let el = document.createElement(tag);
@@ -139,27 +148,35 @@ function encodeQueryString(obj) {
     .join("&");
 }
 
-function createUploadModal() {
+// `onAdded` is called after a batch of files in which at least one new
+// activity was added.
+function createUploadModal(onAdded) {
   const { div, form, input, label, p, code } = createElement;
 
   const resultContainer = div({ class: "__results" });
   const progressBar = div({ class: "__progress" });
+  let added = false;
 
   const uploader = new FileUploader({
     onProgress({ fileName, success, message, progress }) {
       resultContainer.style.display = "block";
       progressBar.style.opacity = 1;
       progressBar.style.width = `${progress}%`;
+      const classes = ["__row", success ? "--success" : "--error"];
+      if (success && message) classes.push("--note");
       resultContainer.prepend(
-        div({ class: `__row ${success ? "--success" : "--error"}` }, [
+        div({ class: classes.join(" ") }, [
           div({ class: "__file", title: fileName }, fileName),
           message,
         ]),
       );
+      added ||= success && !message;
     },
 
     onComplete() {
       progressBar.style.opacity = 0;
+      if (added) onAdded?.();
+      added = false;
     },
   });
 
@@ -184,9 +201,13 @@ function createUploadModal() {
       type: "file",
       multiple: true,
       style: { display: "none" },
-      change: (ev) => uploader.enqueueAll(ev.target.files),
+      change: (ev) => {
+        uploader.enqueueAll(ev.target.files);
+        // Without this, choosing the same file again is no change
+        ev.target.value = "";
+      },
     }),
-    label({ for: "__file-input" }, [
+    label({ for: "__file-input", role: "button", tabindex: 0 }, [
       progressBar,
       p({}, [
         "Drop ",
@@ -214,14 +235,21 @@ function createUploadModal() {
 class FileUploader {
   constructor(hooks) {
     this.queue = [];
-    this.token = window.localStorage.getItem("api-token");
+    this.token = null;
+    try {
+      this.token = window.localStorage.getItem("api-token");
+    } catch (_err) {
+      // Storage is unavailable, so the token has to be typed in each time
+    }
     this.onProgress = hooks.onProgress || (() => {});
     this.onComplete = hooks.onComplete || (() => {});
   }
 
   updateAPIToken() {
     this.token = window.prompt("Enter API token to continue uploading") || "";
-    window.localStorage.setItem("api-token", this.token);
+    try {
+      window.localStorage.setItem("api-token", this.token);
+    } catch (_err) {}
     return this.token !== "";
   }
 
@@ -282,7 +310,13 @@ class FileUploader {
     }
 
     if (res.status === 200) {
-      return { success: true, message: null };
+      // The server also answers 200 for a file whose activity it already
+      // has, and says so in the body
+      const text = await res.text().catch(() => "");
+      return {
+        success: true,
+        message: text.startsWith("duplicate") ? "already imported" : null,
+      };
     } else if (res.status === 401) {
       // Unauthorized -- retriable if user updates the token
       if (this.updateAPIToken()) {
@@ -305,7 +339,7 @@ function createModal(header, body) {
   const { dialog, div, button } = createElement;
 
   const closeBtn = button({ class: "__button" }, "Close");
-  const node = dialog({ class: "modal", open: "" }, [
+  const node = dialog({ class: "modal" }, [
     div({ class: "__panel" }, [
       div({ class: "__header" }, header),
       div({ class: "__body" }, body),
@@ -320,7 +354,10 @@ function createModal(header, body) {
   node.addEventListener("close", () => node.remove());
   closeBtn.addEventListener("click", () => node.close());
 
+  // Shown as a modal, the browser keeps focus inside the dialog, closes it
+  // on Escape, and puts focus back where it was afterwards
   document.body.appendChild(node);
+  node.showModal();
   return node;
 }
 
@@ -655,6 +692,10 @@ class ActivityInspector {
             signal: request.signal,
           });
 
+          // A layer whose filter the server refuses has nothing to list.
+          // The settings panel already shows what is wrong with it.
+          if (res.status === 400) return EMPTY_COLLECTION;
+
           if (!res.ok) {
             throw new Error(await res.text());
           }
@@ -758,6 +799,10 @@ class ActivityInspector {
 }
 
 class UploadButton {
+  constructor(onAdded) {
+    this.onAdded = onAdded;
+  }
+
   onAdd(_map) {
     const { div, button } = createElement;
 
@@ -778,7 +823,7 @@ class UploadButton {
       {
         class: "maplibregl-ctrl maplibregl-ctrl-group",
         contextmenu: (ev) => ev.preventDefault(),
-        click: () => createUploadModal(),
+        click: () => createUploadModal(this.onAdded),
       },
       btn,
     );
@@ -795,7 +840,10 @@ function createPropertyModal(props) {
 
   const body = div({ class: "__body" });
   const arrow = span({ class: "__sort-arrow" });
-  const countHeader = div({ class: "__sort" }, ["Activities", arrow]);
+  const countHeader = div({ class: "__sort", role: "button", tabindex: 0 }, [
+    "Activities",
+    arrow,
+  ]);
 
   countHeader.addEventListener("click", () => {
     order = order === null ? "desc" : order === "desc" ? "asc" : null;
@@ -1066,6 +1114,11 @@ class SavedBasemaps {
 
   constructor() {
     this.items = [];
+    this.load();
+  }
+
+  // Read the list from storage. Another tab may have changed it since.
+  load() {
     try {
       const stored = window.localStorage.getItem(SavedBasemaps.STORAGE_KEY);
       this.items = JSON.parse(stored ?? "[]")
@@ -1099,10 +1152,14 @@ class SavedBasemaps {
     return null;
   }
 
+  // Returns false, and changes nothing, if the list can't be stored
   save(basemap, replacing = null) {
+    const before = [...this.items];
     const index = this.items.findIndex((it) => it.name === replacing);
     index === -1 ? this.items.push(basemap) : (this.items[index] = basemap);
-    this._store();
+    if (this._store()) return true;
+    this.items = before;
+    return false;
   }
 
   remove(name) {
@@ -1116,8 +1173,10 @@ class SavedBasemaps {
         SavedBasemaps.STORAGE_KEY,
         JSON.stringify(this.items),
       );
+      return true;
     } catch (err) {
       console.error("Failed to store saved basemaps", err);
+      return false;
     }
   }
 }
@@ -1254,6 +1313,7 @@ class GradientEditor {
 
     this.colorInput = input({
       type: "color",
+      "aria-label": "Color",
       input: () =>
         this.updateSelected({
           color: [
@@ -1302,7 +1362,13 @@ class GradientEditor {
     this.panel = div(
       {
         class: "__panel",
-        keydown: (ev) => ev.key === "Escape" && this.select(null),
+        keydown: (ev) => {
+          if (ev.key !== "Escape") return;
+          // The panel is about to be hidden, so move focus to its stop
+          const handle = this.handles[this.stops.indexOf(this.activeStop)];
+          this.select(null);
+          handle?.focus();
+        },
       },
       [
         div({ class: "__row" }, [
@@ -1451,7 +1517,13 @@ const newLayer = (props = {}) => ({
 // uses the same keys with N appended, eg: `filter2`. `layers` is how many
 // there are, and `layer` is the selected one.
 function layersFromParams(params, presets) {
-  const date = (value) => (/^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null);
+  // A date the date input can show: `2024-02-30` has the right shape but
+  // isn't one
+  const date = (value) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return parsed.toJSON()?.startsWith(value) ? value : null;
+  };
 
   const numbered = Object.keys(params)
     .map((key) => /^(?:before|after|filter|color|gradient|hide)([2-9])$/.exec(key))
@@ -1942,7 +2014,14 @@ function createFilterModal(text, properties, onChange) {
       apply();
     });
     opSelect.addEventListener("input", () => {
+      const previous = row.op;
       row.op = opSelect.value;
+      // "is not set" counts as two terms, and may not fit
+      if (filterTerms(model.rows) > MAX_FILTER_TERMS) {
+        row.op = previous;
+        opSelect.value = previous;
+        return;
+      }
       if (FILTER_COMPARISONS.includes(row.op)) {
         row.kind = filterValueKind(row.value, types());
       }
@@ -1995,6 +2074,8 @@ function createFilterModal(text, properties, onChange) {
         span(
           {
             class: "modal-link",
+            role: "button",
+            tabindex: 0,
             click: () => {
               // Leave room for the new row to become `!(has? key)`.
               if (filterTerms(model.rows) + 2 > MAX_FILTER_TERMS) return;
@@ -2022,9 +2103,16 @@ async function createAddLayerModal(onAdd) {
       .catch(() => null),
   ]);
 
-  const values = (types?.values ?? []).filter(
-    ({ value }) => typeof value === "string" && value,
-  );
+  // A type holding both kinds of quote can't be written as a filter, so
+  // there's no layer to make for it
+  const values = (types?.values ?? [])
+    .filter(({ value }) => typeof value === "string" && value)
+    .map(({ value, count }) => ({
+      value,
+      count,
+      filter: formatFilterRow({ key, op: "=", value, kind: "string" }),
+    }))
+    .filter(({ filter }) => filter != null);
   if (values.length === 0) return onAdd(null);
 
   const fmt = new Intl.NumberFormat();
@@ -2050,12 +2138,8 @@ async function createAddLayerModal(onAdd) {
       ]),
       div({ class: "__body" }, [
         row(div({}, "All activities"), total, null),
-        ...values.map(({ value, count }) =>
-          row(
-            div({ class: "__prop", title: value }, value),
-            count,
-            formatFilterRow({ key, op: "=", value, kind: "string" }),
-          ),
+        ...values.map(({ value, count, filter }) =>
+          row(div({ class: "__prop", title: value }, value), count, filter),
         ),
         types.truncated
           ? div({ class: "__row" }, "Only the most common types are listed.")

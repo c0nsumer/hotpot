@@ -198,6 +198,13 @@ pub fn run_blocking(addr: SocketAddr, db: Database, config: Config) -> Result<()
     Ok(())
 }
 
+/// Make JSON safe to put inside a `<script>` element. A `</script>` or
+/// `<!--` in a string (eg: a property name from an imported CSV) would
+/// otherwise end the script or change how the rest of it is read.
+fn script_json(json: &str) -> String {
+    json.replace('<', "\\u003c")
+}
+
 async fn index(
     State(AppState {
         config,
@@ -246,9 +253,9 @@ async fn index(
             config.routes.upload,
             config.routes.render,
             config.routes.inspect,
-            properties,
-            gradient_presets,
-            serde_json::Value::from(env!("VERSION_STRING")),
+            script_json(&properties),
+            script_json(&gradient_presets),
+            script_json(&serde_json::Value::from(env!("VERSION_STRING")).to_string()),
             // Tiles above the highest stored zoom level are a 404.
             db_config.zoom_levels.iter().max().copied().unwrap_or(0),
         )
@@ -857,6 +864,18 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn test_script_json_escapes_markup() {
+        let json = serde_json::json!({ "</script><script>alert(1)</script>": "<!--" }).to_string();
+        let escaped = script_json(&json);
+
+        assert!(!escaped.contains('<'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&escaped).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        );
+    }
 
     #[tokio::test]
     async fn test_activity_count_database_error_is_500() {
