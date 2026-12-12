@@ -464,12 +464,15 @@
             options.selected = options.layers.length - 1;
         }
 
+        // Set until the layer list is next drawn
+        let layerRemoved = false;
         function removeSelectedLayer() {
             const index = options.selected;
             const layers = options.layers.filter((_layer, i) => i !== index);
             if (layers.length === 0) return;
             // Text still being typed belongs to the layer that's going away
             layerInputPending = false;
+            layerRemoved = true;
             // One layer has no control to show it again
             if (layers.length === 1) layers[0] = { ...layers[0], hidden: false };
 
@@ -531,22 +534,28 @@
                         );
                         toggle.dataset.layerControl = `toggle-${i}`;
 
-                        return div({ class: classes.join(" ").trim() }, [
-                            nameButton,
+                        const remove =
                             i === selected
                                 ? iconButton("Remove layer", TRASH_ICON, () => removeSelectedLayer())
-                                : null,
-                            toggle,
-                        ]);
+                                : null;
+                        if (remove) remove.dataset.layerControl = "remove";
+
+                        return div({ class: classes.join(" ").trim() }, [nameButton, remove, toggle]);
                     })
                     .reverse(),
             );
 
-            if (focused) {
+            // The list was rebuilt, so put focus back. The trash button
+            // goes away with its layer: focus moves to the layer selected
+            // next, or to "Add layer" when the list is gone.
+            if (focused === "remove" && layerRemoved) {
+                (nodes.layerList.querySelector(`[data-layer-control="name-${selected}"]`) ?? nodes.addLayer).focus();
+            } else if (focused) {
                 nodes.layerList
                     .querySelector(`[data-layer-control="${focused}"]`)
                     ?.focus();
             }
+            layerRemoved = false;
         }
 
         nodes.addLayer.addEventListener("click", () => createAddLayerModal(addLayer));

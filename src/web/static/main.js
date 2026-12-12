@@ -1317,7 +1317,13 @@ class GradientEditor {
     this.panel = div(
       {
         class: "__panel",
-        keydown: (ev) => ev.key === "Escape" && this.select(null),
+        keydown: (ev) => {
+          if (ev.key !== "Escape") return;
+          // The panel is about to be hidden, so move focus to its stop
+          const handle = this.handles[this.stops.indexOf(this.activeStop)];
+          this.select(null);
+          handle?.focus();
+        },
       },
       [
         div({ class: "__row" }, [
