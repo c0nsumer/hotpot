@@ -305,7 +305,7 @@ function createModal(header, body) {
   const { dialog, div, button } = createElement;
 
   const closeBtn = button({ class: "__button" }, "Close");
-  const node = dialog({ class: "modal", open: "" }, [
+  const node = dialog({ class: "modal" }, [
     div({ class: "__panel" }, [
       div({ class: "__header" }, header),
       div({ class: "__body" }, body),
@@ -320,7 +320,10 @@ function createModal(header, body) {
   node.addEventListener("close", () => node.remove());
   closeBtn.addEventListener("click", () => node.close());
 
+  // Shown as a modal, the browser keeps focus inside the dialog, closes it
+  // on Escape, and puts focus back where it was afterwards
   document.body.appendChild(node);
+  node.showModal();
   return node;
 }
 
