@@ -12,7 +12,7 @@ use csv::StringRecord;
 use fitparser::de::{DecodeOption, FitObject, FitStreamProcessor};
 use fitparser::profile::MesgNum;
 use flate2::read::GzDecoder;
-use geo::{Distance, Euclidean, MapCoords, Simplify};
+use geo::{Distance, Euclidean, MapCoords};
 use geo_types::{LineString, MultiLineString, Point};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use rusqlite::{OptionalExtension, params};
@@ -541,11 +541,22 @@ pub fn upsert(
     config: &db::Config,
 ) -> Result<i64> {
     let identity = Identity::of(&activity);
-    let tx = conn.transaction()?;
+    let tx = write_transaction(conn)?;
     let activity_id = upsert_tx(&tx, name, activity, identity, config)?;
     tx.commit()?;
 
     Ok(activity_id)
+}
+
+/// Start a transaction which holds the write lock from its first statement.
+///
+/// A plain (deferred) transaction which reads before it writes, as the
+/// duplicate lookup does, only asks for the write lock at its first write. If
+/// another connection has written in the meantime, SQLite fails it there and
+/// then with "database is locked", without waiting out the busy timeout. Two
+/// uploads at the same moment were enough for that.
+fn write_transaction(conn: &mut rusqlite::Connection) -> Result<rusqlite::Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 
 /// What became of an activity given to [`upsert_unique`].
@@ -592,7 +603,7 @@ fn upsert_unique_with(
     prefer_new: impl Fn(&str) -> bool,
 ) -> Result<Upserted> {
     let identity = Identity::of(&activity);
-    let tx = conn.transaction()?;
+    let tx = write_transaction(conn)?;
 
     let existing = find_duplicate(&tx, name, &identity, config)?;
 
@@ -712,6 +723,46 @@ fn delete_tx(tx: &rusqlite::Transaction, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remove what is stored for the tracks of the multi-track file `file_key`
+/// beyond its first `keep` tracks. A file that is stored again with fewer
+/// tracks than it had would otherwise leave its old ones behind.
+pub fn delete_tracks_beyond(
+    conn: &mut rusqlite::Connection,
+    file_key: &str,
+    keep: usize,
+) -> Result<usize> {
+    let tx = write_transaction(conn)?;
+
+    // Track keys are `<file_key>#<n>`. '$' is the character after '#'.
+    let first = format!("{file_key}#");
+    let end = format!("{file_key}$");
+
+    let mut stale: Vec<String> = vec![];
+    for table in ["activities", "duplicate_activities"] {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT file FROM {table} WHERE file >= ? AND file < ?"
+        ))?;
+        let keys = stmt.query_map(params![first, end], |row| row.get::<_, String>(0))?;
+        for key in keys {
+            let key = key?;
+            if key[first.len()..].parse::<usize>().is_ok_and(|n| n > keep) {
+                stale.push(key);
+            }
+        }
+    }
+
+    for key in &stale {
+        delete_tx(&tx, key)?;
+        tx.execute(
+            "DELETE FROM duplicate_activities WHERE file = ?",
+            params![key],
+        )?;
+    }
+    tx.commit()?;
+
+    Ok(stale.len())
+}
+
 fn record_duplicate(
     tx: &rusqlite::Transaction,
     key: &str,
@@ -792,7 +843,7 @@ fn upsert_tx(
             name,
             activity.title,
             // Stored as TEXT and filtered lexically, so offsets must be uniform.
-            activity.start_time.map(|t| t.to_offset(UtcOffset::UTC)),
+            utc_start_time(activity.start_time),
             serde_json::to_string(&activity.properties)?,
             OffsetDateTime::now_utc(),
             content_hash,
@@ -818,14 +869,15 @@ fn upsert_tx(
     let tile_size = config.tile_extent as f64;
     for (tile, line) in activity.clip_to_tiles(config).iter() {
         // Have to type-dance a bit because geo::Simplify requires f64
-        let simplified_line = line
-            .map_coords(|c| {
+        let simplified_line = simplify_line(
+            &line.map_coords(|c| {
                 // For reasons I cannot remember, we store tile activity data
                 // with inverted Y coordinates from the pixel data.
                 let flip_y = tile_size - c.y;
                 (c.x, flip_y).into()
-            })
-            .simplify(4.0);
+            }),
+            4.0,
+        );
 
         let coords = encode_line(&simplified_line)?;
         insert_tile.insert(params![activity_id, tile.z, tile.x, tile.y, coords])?;
@@ -834,6 +886,66 @@ fn upsert_tx(
     drop(insert_tile);
 
     Ok(activity_id)
+}
+
+/// Ramer-Douglas-Peucker simplification, keeping exactly the points that
+/// `geo::Simplify` keeps.
+///
+/// `geo` recurses once per split. A line which splits off one point at a time
+/// (a sawtooth of some 8,000 points within one tile is enough) goes deep
+/// enough to overflow the stack of the thread it runs on, which aborts the
+/// process. This keeps the ranges still to be split on the heap instead.
+fn simplify_line(line: &LineString<f64>, epsilon: f64) -> LineString<f64> {
+    let coords = &line.0;
+    if coords.len() <= 2 || epsilon <= 0.0 {
+        return line.clone();
+    }
+
+    let mut keep = vec![false; coords.len()];
+    keep[0] = true;
+    keep[coords.len() - 1] = true;
+
+    let mut ranges = vec![(0, coords.len() - 1)];
+    while let Some((first, last)) = ranges.pop() {
+        if last - first < 2 {
+            continue;
+        }
+
+        // The point furthest from the line between the ends. Of several
+        // equally far, the last one, as `geo` has it.
+        let chord = geo::Line::new(coords[first], coords[last]);
+        let mut farthest = (first, 0.0);
+        for (i, coord) in coords.iter().enumerate().take(last).skip(first + 1) {
+            let distance = Euclidean.distance(*coord, &chord);
+            if distance >= farthest.1 {
+                farthest = (i, distance);
+            }
+        }
+
+        if farthest.1 > epsilon {
+            keep[farthest.0] = true;
+            ranges.push((first, farthest.0));
+            ranges.push((farthest.0, last));
+        }
+    }
+
+    coords
+        .iter()
+        .zip(keep)
+        .filter_map(|(coord, keep)| keep.then_some(*coord))
+        .collect()
+}
+
+/// A start time as it's stored: in UTC, or not at all if it can't be written
+/// as a four digit year there.
+///
+/// A time near either end of the range (`9999-12-31T23:59:59-01:00`,
+/// `0000-01-01T00:00:00+01:00`) is a valid time in its own offset but not in
+/// UTC. `OffsetDateTime::to_offset` panics on the first, and the second is
+/// stored but can't be formatted when it's read back.
+fn utc_start_time(time: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+    time.and_then(|t| t.checked_to_offset(UtcOffset::UTC))
+        .filter(|t| (0..=9999).contains(&t.year()))
 }
 
 pub struct PropertySource {
@@ -1218,6 +1330,8 @@ pub fn import_path(
 
 #[cfg(test)]
 mod tests {
+    use geo::Simplify;
+
     use super::*;
 
     #[test]
@@ -1275,6 +1389,39 @@ mod tests {
                 .map(|(_, line)| line.0.len())
                 .collect();
             assert_eq!(lines, [2, 2], "z{z}");
+        }
+    }
+
+    #[test]
+    fn test_clip_drops_points_without_a_real_longitude() {
+        let config = db::Config {
+            zoom_levels: vec![8, 16],
+            trim_dist: 0.0,
+            ..db::Config::default()
+        };
+        let clean = vec![
+            (13.4001, 52.5201),
+            (13.4002, 52.5202),
+            (13.4003, 52.5203),
+            (13.4004, 52.5204),
+        ];
+        let expected: Vec<_> = test_activity(clean.clone())
+            .clip_to_tiles(&config)
+            .iter()
+            .map(|(tile, line)| (*tile, line.clone()))
+            .collect();
+
+        // A GPX file can say `lon="NaN"`. That used to draw a line to x = 0.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut coords = clean.clone();
+            coords.insert(2, (bad, 52.5202));
+
+            let clipped: Vec<_> = test_activity(coords)
+                .clip_to_tiles(&config)
+                .iter()
+                .map(|(tile, line)| (*tile, line.clone()))
+                .collect();
+            assert_eq!(clipped, expected, "longitude {bad}");
         }
     }
 
@@ -1499,6 +1646,86 @@ mod tests {
             .unwrap();
         assert!(rows > 0);
         assert_eq!(short, 0, "{short} of {rows} rows have < 2 points");
+    }
+
+    #[test]
+    fn test_simplify_line_matches_geo() {
+        // A small fixed-seed generator, so the lines are the same every run.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |range: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % range
+        };
+
+        for case in 0..2000 {
+            let len = next(40) as usize;
+            // Tile pixel coordinates are whole numbers, which makes ties
+            // between equally far points common. Keep those in.
+            let spread = [4, 16, 2048][case % 3];
+            let line: LineString<f64> = (0..len)
+                .map(|_| (next(spread) as f64, next(spread) as f64))
+                .collect();
+
+            for epsilon in [0.0, 1.0, 4.0] {
+                assert_eq!(
+                    simplify_line(&line, epsilon),
+                    line.simplify(epsilon),
+                    "{line:?} at {epsilon}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_simplify_line_survives_a_long_sawtooth() {
+        // Every peak is as far from the line between the ends as every other,
+        // so each split takes off a single point. `geo::Simplify` overflows
+        // the stack on this.
+        let line: LineString<f64> = (0..12_000)
+            .map(|i| (f64::from(i) * 0.01, f64::from(i % 2) * 14.0))
+            .collect();
+
+        // Nearly every point is a corner, and kept.
+        let simplified = simplify_line(&line, 4.0);
+        assert!(simplified.0.len() > line.0.len() / 2);
+    }
+
+    #[test]
+    fn test_upsert_drops_start_time_out_of_range_in_utc() {
+        use time::format_description::well_known::Rfc3339;
+
+        let db = Database::memory().unwrap();
+        let mut conn = db.connection().unwrap();
+
+        // Each of these is a valid time as written. The first two aren't
+        // once they're in UTC: year 10000, and the year before year 0.
+        for (key, time, kept) in [
+            ("late.gpx", "9999-12-31T23:59:59-01:00", false),
+            ("early.gpx", "0000-01-01T00:00:00+01:00", false),
+            ("fine.gpx", "2020-06-01T12:00:00+02:00", true),
+        ] {
+            let mut activity = test_activity(vec![(13.40, 52.52), (13.41, 52.53)]);
+            activity.start_time = Some(OffsetDateTime::parse(time, &Rfc3339).unwrap());
+            upsert(&mut conn, key, activity, &db::Config::default()).unwrap();
+
+            let stored: Option<OffsetDateTime> = conn
+                .query_row(
+                    "SELECT start_time FROM activities WHERE file = ?",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored.is_some(), kept, "{time}");
+        }
+
+        // And everything stored can be listed.
+        let info = db.activity_info(&db::ActivityFilter::default()).unwrap();
+        assert_eq!(info.len(), 3);
+        for activity in info {
+            serde_json::to_string(&activity).unwrap();
+        }
     }
 
     fn tcx_with_time(time: &str) -> Vec<u8> {
@@ -2125,6 +2352,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hash(&conn, "c"), None);
+    }
+
+    #[test]
+    fn test_upsert_unique_from_many_connections_at_once() {
+        let (_dir, db) = file_db();
+
+        // The same activity under eight names, each from its own connection
+        // and all at the same moment, several times over.
+        for round in 0..10 {
+            let barrier = std::sync::Barrier::new(8);
+            let results: Vec<Result<Upserted>> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..8)
+                    .map(|i| {
+                        let (db, barrier) = (&db, &barrier);
+                        scope.spawn(move || {
+                            let mut conn = db.connection()?;
+                            barrier.wait();
+                            upsert_unique(
+                                &mut conn,
+                                &format!("upload:{round}-{i}.gpx"),
+                                test_activity(line(round)),
+                                &db::Config::default(),
+                            )
+                        })
+                    })
+                    .collect();
+                writers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+
+            let mut stored = 0;
+            for result in results {
+                match result.expect("no writer should fail") {
+                    Upserted::Stored(_) => stored += 1,
+                    Upserted::Duplicate { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(stored, 1, "round {round}");
+        }
+
+        assert_eq!(stored_files(&db).len(), 10);
+        assert_eq!(stored_duplicates(&db).len(), 70);
     }
 
     #[test]

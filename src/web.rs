@@ -698,19 +698,24 @@ async fn upload_activity(
         let reader = Cursor::new(bytes);
 
         // A GPX file can hold several tracks, each stored as its own activity.
+        let file_key = format!("upload:{}", file_name);
         let mut added = 0;
         let mut duplicates = 0;
+        let mut tracks = 0;
+        let mut read_whole_file = true;
         for (index, activity) in activity::read_all(reader, media_type, comp, false).enumerate() {
+            tracks = index + 1;
             let activity = match activity {
                 Ok(Some(activity)) => activity,
                 Ok(None) => continue,
                 Err(err) => {
                     tracing::error!(track = index + 1, "failed to read activity: {:?}", err);
+                    read_whole_file = false;
                     continue;
                 }
             };
 
-            let activity_id = activity::track_key(&format!("upload:{}", file_name), index);
+            let activity_id = activity::track_key(&file_key, index);
 
             match db.connection().and_then(|mut conn| {
                 activity::upsert_unique(&mut conn, &activity_id, activity, &db_config)
@@ -735,6 +740,18 @@ async fn upload_activity(
             return (StatusCode::UNPROCESSABLE_ENTITY, "couldn't read file");
         }
         any_added |= added > 0;
+
+        // The same name again replaces what was there. If the file now has
+        // fewer tracks, the tracks it no longer has go too. (Not after a read
+        // error: then how many tracks the file has isn't known.)
+        if read_whole_file
+            && let Err(err) = db
+                .connection()
+                .and_then(|mut conn| activity::delete_tracks_beyond(&mut conn, &file_key, tracks))
+        {
+            tracing::error!("failed to remove old tracks: {:?}", err);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "something went wrong");
+        }
     }
 
     if !have_file {
@@ -1267,6 +1284,71 @@ mod tests {
             upload(&router, "d.gpx", "<gpx></gpx>").await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    #[tokio::test]
+    async fn test_upload_with_fewer_tracks_removes_the_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+        let router = upload_router(Database::new(&path).unwrap());
+        let db = Database::open(&path).unwrap();
+
+        let files = || -> Vec<String> {
+            let conn = db.connection().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT file FROM activities ORDER BY file")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let tile_rows = || -> usize {
+            let conn = db.connection().unwrap();
+            conn.query_row(
+                "SELECT count(*) FROM activity_tiles \
+                 WHERE activity_id NOT IN (SELECT id FROM activities)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // Another file whose name starts the same way must be left alone.
+        upload(&router, "a.gpx.gpx", &gpx(&[8, 9])).await;
+        upload(&router, "a.gpx", &gpx(&[1, 2, 3, 1])).await;
+        assert_eq!(
+            files(),
+            [
+                "upload:a.gpx",
+                "upload:a.gpx#2",
+                "upload:a.gpx#3",
+                "upload:a.gpx.gpx",
+                "upload:a.gpx.gpx#2",
+            ]
+        );
+        assert_eq!(db.duplicate_info().unwrap().len(), 1);
+
+        // Two tracks now: the third goes, and so does the note that the
+        // fourth was a duplicate.
+        upload(&router, "a.gpx", &gpx(&[4, 5])).await;
+        assert_eq!(
+            files(),
+            [
+                "upload:a.gpx",
+                "upload:a.gpx#2",
+                "upload:a.gpx.gpx",
+                "upload:a.gpx.gpx#2",
+            ]
+        );
+        assert!(db.duplicate_info().unwrap().is_empty());
+
+        upload(&router, "a.gpx", &gpx(&[6])).await;
+        assert_eq!(
+            files(),
+            ["upload:a.gpx", "upload:a.gpx.gpx", "upload:a.gpx.gpx#2"]
+        );
+        assert_eq!(tile_rows(), 0, "no tile rows left without an activity");
     }
 
     #[tokio::test]

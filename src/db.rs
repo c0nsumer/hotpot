@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use geo::LineString;
 use geo_types::Coord;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -192,6 +192,11 @@ impl Database {
             );
         }
 
+        // Open one connection by hand first. If the pool is asked to open a
+        // database that can't be opened, it keeps retrying for 30 seconds
+        // before it gives up.
+        Self::check_connection(&manager)?;
+
         let pool = r2d2::Pool::new(manager)?;
         let mut conn = pool.get()?;
 
@@ -206,6 +211,16 @@ impl Database {
         config.save(&mut conn)?;
 
         Ok(Database { pool })
+    }
+
+    fn check_connection(manager: &SqliteConnectionManager) -> Result<()> {
+        use r2d2::ManageConnection;
+
+        let conn = manager.connect()?;
+        // Opening is lazy, so read something to find out now whether this is
+        // a database at all.
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// Open an existing database, fail if it doesn't exist
@@ -333,8 +348,8 @@ impl Config {
         let mut rows = stmt.query([])?;
 
         while let Some(row) = rows.next()? {
-            let key: String = row.get_unwrap(0);
-            let value: String = row.get_unwrap(1);
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
 
             match key.as_str() {
                 "zoom_levels" => cfg.zoom_levels = serde_json::from_str(&value)?,
@@ -349,7 +364,31 @@ impl Config {
             }
         }
 
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Reject values which the renderer can't work with. These come from the
+    /// `config` table, which people edit by hand.
+    fn validate(&self) -> Result<()> {
+        let Some(max_zoom) = self.zoom_levels.iter().max() else {
+            anyhow::bail!("config: zoom_levels is empty");
+        };
+
+        // Pixel positions at the deepest stored zoom are computed as u32.
+        let fits = 1u32
+            .checked_shl(u32::from(*max_zoom))
+            .and_then(|tiles| tiles.checked_mul(self.tile_extent))
+            .is_some();
+        if self.tile_extent == 0 || !fits {
+            anyhow::bail!(
+                "config: tile_extent {} is not usable with zoom level {}",
+                self.tile_extent,
+                max_zoom
+            );
+        }
+
+        Ok(())
     }
 
     fn save(&self, conn: &mut rusqlite::Connection) -> Result<()> {
@@ -551,13 +590,13 @@ impl Database {
         let mut rows = stmt.query(&params[..])?;
         while let Some(row) = rows.next()? {
             info.push(ActivityInfo {
-                file_name: row.get_unwrap(0),
-                title: row.get_unwrap(1),
-                start_time: row.get_unwrap(2),
-                properties: serde_json::from_str(&row.get_unwrap::<_, String>(3))
-                    .expect("activity `properties` should contain valid JSON"),
-                created_at: row.get_unwrap(4),
-                tile_count: row.get_unwrap(5),
+                file_name: row.get(0)?,
+                title: row.get(1)?,
+                start_time: row.get(2)?,
+                properties: serde_json::from_str(&row.get::<_, String>(3)?)
+                    .context("activity `properties` is not a JSON object")?,
+                created_at: row.get(4)?,
+                tile_count: row.get(5)?,
             });
         }
 
@@ -614,11 +653,11 @@ impl Database {
 
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let count: usize = row.get_unwrap(1);
-            let types_raw: String = row.get_unwrap(2);
+            let count: usize = row.get(1)?;
+            let types_raw: String = row.get(2)?;
             let mut types: Vec<_> = types_raw.split(',').map(String::from).collect();
             types.sort();
-            properties.insert(row.get_unwrap(0), PropertyStats { count, types });
+            properties.insert(row.get(0)?, PropertyStats { count, types });
         }
 
         Ok(properties)
@@ -1362,5 +1401,104 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
         assert!(db.load_config().unwrap().near_duplicates);
+    }
+
+    #[test]
+    fn test_unopenable_database_fails_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let not_a_database = dir.path().join("garbage.sqlite3");
+        std::fs::write(&not_a_database, vec![0xAB; 8192]).unwrap();
+
+        let paths = [
+            dir.path().join("missing").join("test.sqlite3"),
+            dir.path().to_path_buf(),
+            not_a_database,
+        ];
+        for path in paths {
+            let started = std::time::Instant::now();
+            assert!(Database::new(&path).is_err(), "{}", path.display());
+
+            // The connection pool's own timeout is 30 seconds.
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 10, "{}: {elapsed:?}", path.display());
+        }
+    }
+
+    #[test]
+    fn test_unreadable_rows_are_errors() {
+        // Each statement leaves a row that some reader can't make sense of.
+        // That used to be a panic.
+        let damage = [
+            "UPDATE activities SET start_time = 'not a date'",
+            "UPDATE activities SET start_time = 1600000000",
+            "UPDATE activities SET title = x'fffe'",
+            "UPDATE activities SET file = x'fffe'",
+            "UPDATE activities SET properties = jsonb('[1, 2]')",
+            "UPDATE activities SET properties = jsonb('\"text\"')",
+            "UPDATE config SET key = x'fffe' WHERE key = 'trim_dist'",
+        ];
+
+        for sql in damage {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite3");
+            let db = Database::new(&path).unwrap();
+
+            let conn = db.connection().unwrap();
+            insert(&conn, "a.gpx", &json!({"activity_type": "cycling"}));
+            assert_eq!(
+                db.activity_info(&ActivityFilter::default()).unwrap().len(),
+                1
+            );
+            assert_eq!(conn.execute(sql, []).unwrap(), 1, "{sql}");
+
+            let results = [
+                db.activity_info(&ActivityFilter::default()).is_err(),
+                db.count_properties().is_err(),
+                db.load_config().is_err(),
+            ];
+            assert!(results.contains(&true), "{sql}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn test_unusable_config_is_an_error() {
+        let bad = [
+            ("zoom_levels", "[]"),
+            ("zoom_levels", "[2, 6, 40]"),
+            ("zoom_levels", "[2, 6, 22]"),
+            ("tile_extent", "0"),
+            ("tile_extent", "65536"),
+            ("tile_extent", "4294967295"),
+        ];
+        for (key, value) in bad {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            apply_schema(&mut conn).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+                params![key, value],
+            )
+            .unwrap();
+
+            assert!(Config::load_from(&mut conn).is_err(), "{key} = {value}");
+        }
+
+        let good = [
+            ("zoom_levels", "[16]"),
+            ("zoom_levels", "[2, 6, 10, 14, 16, 18]"),
+            ("tile_extent", "512"),
+            ("tile_extent", "4096"),
+        ];
+        for (key, value) in good {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            apply_schema(&mut conn).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+                params![key, value],
+            )
+            .unwrap();
+
+            assert!(Config::load_from(&mut conn).is_ok(), "{key} = {value}");
+        }
     }
 }

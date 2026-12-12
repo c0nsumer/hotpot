@@ -339,7 +339,9 @@ impl LngLat {
     pub fn xy(&self) -> Option<WebMercator> {
         const QUARTER_PI: f64 = PI * 0.25;
 
-        if !Self::LAT_BOUNDS.contains(&self.0.y()) {
+        // A NaN longitude would otherwise pass every later range check and
+        // be clipped into tiles as if it were a real position.
+        if !self.0.x().is_finite() || !Self::LAT_BOUNDS.contains(&self.0.y()) {
             return None;
         }
 
@@ -440,6 +442,34 @@ impl TileActivityMask {
             (dx * dx + dy * dy) <= radius_sq
         })
     }
+
+    /// The part of the line from `a` to `b` which is within a mask, as the
+    /// last visible point before it and the first visible point after it.
+    /// Both `a` and `b` must be visible.
+    pub fn hidden_part(&self, a: (i32, i32), b: (i32, i32)) -> Option<((i32, i32), (i32, i32))> {
+        if self.0.is_empty() {
+            return None;
+        }
+
+        // Walk the line a pixel at a time.
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let steps = dx.abs().max(dy.abs());
+        let at = |i: i32| {
+            let t = f64::from(i) / f64::from(steps);
+            (
+                a.0 + (f64::from(dx) * t).round() as i32,
+                a.1 + (f64::from(dy) * t).round() as i32,
+            )
+        };
+        let hidden = |i: &i32| {
+            let (x, y) = at(*i);
+            self.is_hidden(x, y)
+        };
+
+        let first = (1..steps).find(hidden)?;
+        let last = (1..steps).rev().find(hidden)?;
+        Some((at(first - 1), at(last + 1)))
+    }
 }
 
 #[cfg(test)]
@@ -466,6 +496,10 @@ mod tests {
     fn test_xy() {
         // Out of bounds.
         assert!(LngLat::new(0.0, -90.0).xy().is_none());
+        assert!(LngLat::new(0.0, f64::NAN).xy().is_none());
+        assert!(LngLat::new(f64::NAN, 10.0).xy().is_none());
+        assert!(LngLat::new(f64::INFINITY, 10.0).xy().is_none());
+        assert!(LngLat::new(f64::NEG_INFINITY, 10.0).xy().is_none());
 
         let max = ORIGIN_OFFSET;
         let min = -ORIGIN_OFFSET;

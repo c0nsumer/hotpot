@@ -3,7 +3,7 @@ use std::fmt::{Debug, Display};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::RangeBounds;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Result, anyhow};
@@ -22,6 +22,9 @@ use hotpot::tile::WebMercatorViewport;
 use hotpot::tile::{LngLat, Tile};
 
 pub use hotpot::*;
+
+/// Largest width or height, in pixels, of an image from `tile` or `render`.
+const MAX_RENDER_SIZE: u32 = 1 << 16;
 
 #[derive(Subcommand)]
 enum Commands {
@@ -191,7 +194,7 @@ struct TileCmdArgs {
     gradient: Option<LinearGradient>,
 
     /// Width of output image in pixels.
-    #[arg(short, long, default_value = "1024", value_parser = clamped(1u32..=(1 << 16)))]
+    #[arg(short, long, default_value = "1024", value_parser = clamped(1u32..=MAX_RENDER_SIZE))]
     width: u32,
 
     /// Path to output image.
@@ -208,12 +211,12 @@ struct RenderCmdArgs {
     viewport: WebMercatorViewport,
 
     /// Width of output image in pixels.
-    #[arg(short, long, default_value = "2048", value_parser = clamped(1u32..=(1 << 16)))]
+    #[arg(short, long, default_value = "2048", value_parser = clamped(1u32..=MAX_RENDER_SIZE))]
     width: u32,
 
     /// Height of output image in pixels. If unset, will be derived from aspect
     /// ratio of given bounds.
-    #[arg(short = 'H', long, value_parser = clamped(1u32..=(1 << 16)))]
+    #[arg(short = 'H', long, value_parser = clamped(1u32..=MAX_RENDER_SIZE))]
     height: Option<u32>,
 
     /// Select activities before this date (YYYY-MM-DD).
@@ -467,6 +470,29 @@ impl GlobalOpts {
         }
     }
 
+    /// Refuse to write a command's output over the database. The output file
+    /// is created (and so emptied) before anything is written to it.
+    fn check_output_path(&self, output: &Path) -> anyhow::Result<()> {
+        let (Ok(db), Ok(output)) = (
+            std::fs::canonicalize(&self.db_path),
+            std::fs::canonicalize(output),
+        ) else {
+            // One of the two doesn't exist, so they can't be the same file.
+            return Ok(());
+        };
+
+        let is_database_file = ["", "-wal", "-shm"].iter().any(|suffix| {
+            let mut path = db.clone().into_os_string();
+            path.push(suffix);
+            output.as_os_str() == path
+        });
+        if is_database_file {
+            anyhow::bail!("output path is the database: {}", output.display());
+        }
+
+        Ok(())
+    }
+
     fn database(&self) -> anyhow::Result<Database> {
         if self.in_memory {
             tracing::warn!("using empty in-memory DB, data will not be persisted");
@@ -562,10 +588,7 @@ fn command_activity_info(global: GlobalOpts, args: ActivitiesCmdArgs) -> Result<
         println!("{}", num_activities);
     } else {
         for info in db.activity_info(&filter)? {
-            println!(
-                "{}",
-                serde_json::to_string(&info).expect("ActivityStat should serialize to JSON")
-            );
+            println!("{}", serde_json::to_string(&info)?);
         }
     }
     Ok(())
@@ -626,6 +649,7 @@ fn command_render_tile(global: GlobalOpts, args: TileCmdArgs) -> Result<()> {
         after,
         gradient,
     } = args;
+    global.check_output_path(&output)?;
     let db = global.database_ro()?;
     let config = db.load_config()?;
     let mut file = BufWriter::new(File::create(output)?);
@@ -652,6 +676,7 @@ fn command_render_view(global: GlobalOpts, args: RenderCmdArgs) -> Result<()> {
         gradient,
         output,
     } = args;
+    global.check_output_path(&output)?;
     let db = global.database_ro()?;
     let config = db.load_config()?;
     let filter = ActivityFilter::new(before, after, filter);
@@ -663,8 +688,9 @@ fn command_render_view(global: GlobalOpts, args: RenderCmdArgs) -> Result<()> {
         let aspect_ratio = viewport.height() / viewport.width();
         let scaled_height = aspect_ratio * width as f64;
 
-        // Ensure extreme aspect ratios don't end up with a zero-height image
-        scaled_height.max(1.0) as u32
+        // Ensure extreme aspect ratios don't end up with a zero-height image,
+        // or one taller than `--height` itself allows.
+        scaled_height.clamp(1.0, MAX_RENDER_SIZE as f64) as u32
     });
 
     let png = raster::render_view(viewport, &gradient, width, height, &filter, &db, &config)?;
@@ -687,6 +713,7 @@ fn command_export(global: GlobalOpts, args: ExportCmdArgs) -> Result<()> {
         description,
         attribution,
     } = args;
+    global.check_output_path(&output)?;
     let db = global.database_ro()?;
     let config = db.load_config()?;
     let filter = ActivityFilter::new(before, after, filter);

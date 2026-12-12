@@ -491,6 +491,58 @@ fn test_export_pmtiles_with_empty_db() {
     assert!(!output_file.exists());
 }
 
+#[test]
+fn test_render_derived_height_is_limited() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let output = temp_dir.path().join("view.png");
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+
+    // A sliver of a viewport: the height that keeps its aspect ratio at this
+    // width is billions of pixels, which used to abort on allocation.
+    build_subcommand(
+        &db_path,
+        "render",
+        &[
+            "--bounds=0,-85,0.0001,85",
+            "--width=4",
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    )
+    .success();
+
+    let png = fs::read(&output).unwrap();
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    assert_eq!(height, 65536);
+}
+
+#[test]
+fn test_output_over_the_database_is_refused() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let db = db_path.to_str().unwrap();
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+    let count = get_activity_count(&db_path);
+    assert!(count > 0);
+
+    // Each of these used to empty or delete the database file.
+    let commands: [(&str, &[&str]); 3] = [
+        ("export", &[db, "--max-zoom", "4"]),
+        ("tile", &["0/0/0", "--output", db]),
+        ("render", &["--bounds=-180,-85,180,85", "--output", db]),
+    ];
+    for (subcommand, args) in commands {
+        let result = build_subcommand(&db_path, subcommand, args).failure();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        assert!(stderr.contains("output path is the database"), "{stderr}");
+
+        assert_eq!(get_activity_count(&db_path), count, "after {subcommand}");
+    }
+}
+
 /// `file name => properties` for every activity, from `hotpot activities`.
 fn get_properties(db_path: &Path) -> std::collections::HashMap<String, serde_json::Value> {
     let assert = build_subcommand(db_path, "activities", &[]);
