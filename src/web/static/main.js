@@ -2014,7 +2014,14 @@ function createFilterModal(text, properties, onChange) {
       apply();
     });
     opSelect.addEventListener("input", () => {
+      const previous = row.op;
       row.op = opSelect.value;
+      // "is not set" counts as two terms, and may not fit
+      if (filterTerms(model.rows) > MAX_FILTER_TERMS) {
+        row.op = previous;
+        opSelect.value = previous;
+        return;
+      }
       if (FILTER_COMPARISONS.includes(row.op)) {
         row.kind = filterValueKind(row.value, types());
       }
