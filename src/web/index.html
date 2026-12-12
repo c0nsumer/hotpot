@@ -199,8 +199,11 @@
             const parts = window.location.hash.slice(1).split("&");
             const params = {};
             for (const part of parts) {
-                const [key, value] = part.split('=');
-                if (key === "map" || !value) continue;
+                // A hand-typed value may have its own "=" in it
+                const split = part.indexOf("=");
+                const key = part.slice(0, split);
+                const value = part.slice(split + 1);
+                if (split === -1 || key === "map" || !value) continue;
                 try {
                     params[key] = decodeURIComponent(value);
                 } catch {
