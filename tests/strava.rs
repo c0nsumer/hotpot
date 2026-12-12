@@ -181,7 +181,15 @@ fn oauth_exchange_stores_the_token() {
         res.text()
             .starts_with("Successfully authenticated with Strava.")
     );
-    assert_no_secrets(&server.log(), "the log");
+
+    // Neither the tokens nor the authorization code are logged.
+    let log = server.log();
+    assert_no_secrets(&log, "the log");
+    assert!(!log.contains("good-code"), "{log}");
+    assert!(
+        log.contains("/strava/auth/exchange_token?[redacted]"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -218,6 +226,15 @@ fn webhook_subscription_validation() {
     let res = server.get("/strava/webhook");
     assert_eq!(res.status, 400);
     assert_no_secrets(&res.text(), "the refusal");
+
+    // However the token is spelled, it's accepted, and kept out of the log.
+    let res = server.get(&format!(
+        "/strava/webhook?hub.mode=subscribe&hub.challenge=abc&hub%2Everify_token={WEBHOOK_SECRET}"
+    ));
+    assert_eq!(res.status, 200);
+    let log = server.log();
+    assert!(log.contains("/strava/webhook?[redacted]"), "{log}");
+    assert_no_secrets(&log, "the log");
 
     // The OAuth routes belong to `strava-auth` alone.
     assert_eq!(server.get("/strava/auth").status, 404);

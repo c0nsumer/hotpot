@@ -871,13 +871,25 @@ async fn store_request_data(req: Request, next: Next) -> Response {
     res
 }
 
+/// A request's URI as it goes in the log. Strava's requests carry secrets in
+/// their query: the webhook's verify token, and the OAuth authorization code.
+/// So the query of anything under `/strava` is left out.
+fn loggable_uri(uri: &Uri) -> String {
+    let is_strava = uri.path() == "/strava" || uri.path().starts_with("/strava/");
+    if is_strava && uri.query().is_some() {
+        format!("{}?[redacted]", uri.path())
+    } else {
+        uri.to_string()
+    }
+}
+
 fn trace_request(res: &Response, latency: Duration, _span: &tracing::Span) {
     let data = res.extensions().get::<RequestData>().unwrap();
 
     tracing::info!(
         status = %res.status().as_u16(),
         method = %data.method,
-        uri = %data.uri,
+        uri = %loggable_uri(&data.uri),
         latency = ?latency,
         size = res.size_hint().exact(),
         "response"
@@ -889,6 +901,37 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn test_loggable_uri_leaves_out_strava_queries() {
+        let logged = |uri: &str| loggable_uri(&uri.parse().unwrap());
+
+        assert_eq!(
+            logged("/strava/webhook?hub.mode=subscribe&hub.verify_token=secret"),
+            "/strava/webhook?[redacted]"
+        );
+        // However the key is spelled.
+        assert_eq!(
+            logged("/strava/webhook?hub%2Everify_token=secret"),
+            "/strava/webhook?[redacted]"
+        );
+        assert_eq!(
+            logged("/strava/auth/exchange_token?state=&code=secret&scope=read"),
+            "/strava/auth/exchange_token?[redacted]"
+        );
+        assert_eq!(logged("/strava/auth"), "/strava/auth");
+
+        // Everything else is logged whole.
+        assert_eq!(
+            logged("/tile/1/2/3?filter=a%3Db&before=2026-01-01"),
+            "/tile/1/2/3?filter=a%3Db&before=2026-01-01"
+        );
+        assert_eq!(logged("/stravaganza?code=1"), "/stravaganza?code=1");
+        assert_eq!(
+            logged("/fetch/garmin?lookback=3"),
+            "/fetch/garmin?lookback=3"
+        );
+    }
 
     #[test]
     fn test_script_json_escapes_markup() {
