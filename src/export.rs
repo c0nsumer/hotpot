@@ -347,7 +347,8 @@ pub fn write_archive<W: Read + Write + Seek>(
 /// Export the heatmap to a PMTiles archive at `path`, replacing any existing
 /// file.
 ///
-/// It's an error if there's nothing to export, and no file is left behind.
+/// It's an error if there's nothing to export. A failed export leaves no new
+/// file behind, and leaves an existing file at `path` alone.
 pub fn export_pmtiles(
     path: &Path,
     opts: &ExportOptions,
@@ -367,24 +368,32 @@ pub fn export_pmtiles(
 
     tracing::info!(?path, tiles = tiles.len(), "starting PMTiles export");
 
+    // Write beside the output and rename when done, so that a failed export
+    // leaves an existing archive at `path` as it was.
+    let partial = partial_path(path);
     let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
-        .open(path)
-        .with_context(|| format!("failed to create {path:?}"))?;
+        .open(&partial)
+        .with_context(|| format!("failed to create {partial:?}"))?;
 
-    let result = write_archive(file, &tiles, opts, filter, db, config).and_then(|summary| {
-        if summary.tile_count() == 0 {
-            bail!(NOTHING_TO_EXPORT);
-        }
-        Ok(summary)
-    });
+    let result = write_archive(file, &tiles, opts, filter, db, config)
+        .and_then(|summary| {
+            if summary.tile_count() == 0 {
+                bail!(NOTHING_TO_EXPORT);
+            }
+            Ok(summary)
+        })
+        .and_then(|summary| {
+            std::fs::rename(&partial, path).with_context(|| format!("failed to write {path:?}"))?;
+            Ok(summary)
+        });
 
     // Don't leave a truncated or empty archive behind.
     if result.is_err() {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&partial);
     }
 
     let summary = result?;
@@ -398,6 +407,14 @@ pub fn export_pmtiles(
     );
 
     Ok(summary)
+}
+
+/// Where the archive for `path` is written until it's complete: in the same
+/// directory, so the rename into place stays on one filesystem.
+fn partial_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.partial", std::process::id()));
+    path.with_file_name(name)
 }
 
 /// Byte offset of the leaf directory offset field within the PMTiles header,

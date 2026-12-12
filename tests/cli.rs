@@ -468,6 +468,26 @@ fn test_export_pmtiles_invalid_options() {
         build_subcommand(&db_path, "export", args).failure();
         assert!(!output_file.exists(), "{args:?} left a file behind");
     }
+
+    // An archive that is already there survives an export that fails, and
+    // nothing else is left in the directory.
+    fs::write(&output_file, b"an earlier export").unwrap();
+    for args in [
+        &[output, "--tile-size=300"][..],
+        &[output, "--before=1990-01-01"],
+    ] {
+        build_subcommand(&db_path, "export", args).failure();
+        assert_eq!(fs::read(&output_file).unwrap(), b"an earlier export");
+    }
+    let partial = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".partial"));
+    assert!(!partial, "a partial archive was left behind");
+
+    // And a good export replaces it.
+    build_subcommand(&db_path, "export", &[output]).success();
+    assert_ne!(fs::read(&output_file).unwrap(), b"an earlier export");
 }
 
 #[test]
