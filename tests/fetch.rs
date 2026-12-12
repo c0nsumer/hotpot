@@ -868,3 +868,86 @@ fn silent_service_times_out() {
         ["garmin:1", "garmin:3", "intervals_icu:i302"]
     );
 }
+
+/// Responses of no reasonable size are given up on, rather than read into
+/// memory whole.
+#[test]
+fn oversized_responses_are_refused() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    const SENT: u64 = 400 * 1024 * 1024;
+
+    // Garmin's token and list.
+    for endless in [TOKEN_PATH, LIST_PATH] {
+        let mock = Mock::start(move |req| {
+            if req.path() == endless {
+                Reply::Stream(SENT)
+            } else {
+                Reply::status(200, GARMIN_JWT)
+            }
+        });
+        let (out, finished) = fetch_garmin(&db, &mock, &[]);
+        assert!(finished);
+        assert_eq!(out.status.code(), Some(1), "{endless}");
+        assert!(
+            text(&out).contains("response body is larger than"),
+            "{endless}: {}",
+            text(&out)
+        );
+    }
+
+    // A download with no end, and a small archive holding a file of 65MB.
+    let bomb = zip_of("3_ACTIVITY.gpx", &vec![b' '; 65 * 1024 * 1024]);
+    assert!(bomb.len() < 1024 * 1024);
+    let garmin = garmin_mock(Garmin {
+        activities: (1..=4).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(move |id| match id {
+            2 => Some(Reply::Stream(SENT)),
+            3 => Some(Reply::bytes(bomb.clone())),
+            _ => None,
+        }),
+    });
+    let (out, finished) = fetch_garmin(&db, &garmin, &[]);
+    assert!(finished);
+    assert_eq!(stored_files(&db), ["garmin:1", "garmin:4"]);
+    let log = text(&out);
+    assert!(
+        log.contains("activity 2: response body is larger than"),
+        "{log}"
+    );
+    assert!(
+        log.contains("activity 3: 3_ACTIVITY.gpx is larger than"),
+        "{log}"
+    );
+
+    // intervals.icu's list, metadata, and file.
+    let endless = Mock::start(|_| Reply::Stream(SENT));
+    let (out, finished) = fetch_icu(&db, &endless, &[]);
+    assert!(finished);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("response body is larger than"));
+
+    let icu = Mock::start(|req| match req.path() {
+        "/api/v1/athlete/0/activities" => Reply::json(json!([{ "id": "i301" }, { "id": "i302" }])),
+        "/api/v1/activity/i301" => Reply::Stream(SENT),
+        "/api/v1/activity/i302" => Reply::json(icu_activity("i302", "Run").1),
+        "/api/v1/activity/i302/file" => Reply::Full {
+            status: 200,
+            headers: vec![(
+                "Content-Disposition".into(),
+                "attachment; filename=\"i302.gpx\"".into(),
+            )],
+            body: vec![b' '; 65 * 1024 * 1024],
+        },
+        _ => Reply::status(404, "not mocked"),
+    });
+    let (out, finished) = fetch_icu(&db, &icu, &[]);
+    assert!(finished);
+    assert_eq!(
+        text(&out).matches("response body is larger than").count(),
+        2,
+        "{}",
+        text(&out)
+    );
+    assert_eq!(stored_files(&db), ["garmin:1", "garmin:4"]);
+}

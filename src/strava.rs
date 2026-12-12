@@ -287,7 +287,7 @@ impl<'a> StravaClient<'a> {
     async fn refresh_token(&self, athlete_id: u64, prev: &AuthToken) -> Result<AuthToken> {
         let client = http_client();
 
-        let token = client
+        let res = client
             .post(format!("{}/api/v3/oauth/token", self.auth.base_url))
             .json(&AuthTokenRefreshRequestBody {
                 client_id: self.auth.client_id,
@@ -296,9 +296,8 @@ impl<'a> StravaClient<'a> {
                 grant_type: "refresh_token",
             })
             .send()
-            .await?
-            .json::<AuthToken>()
             .await?;
+        let token: AuthToken = unwrap_response(res).await?;
 
         self.store_token(athlete_id, &token)?;
 

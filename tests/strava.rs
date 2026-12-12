@@ -687,3 +687,50 @@ fn silent_strava_times_out() {
     assert_eq!(res.status, 500);
     assert_eq!(mock.count("/api/v3/oauth/token"), 1);
 }
+
+/// A response body with no end is given up on, rather than read into memory
+/// for as long as it lasts.
+#[test]
+fn oversized_strava_response_is_refused() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    seed_token(&db, "fake-access-0", now() + 3600);
+
+    const SENT: u64 = 400 * 1024 * 1024;
+    let mock = Mock::start(|_| Reply::Stream(SENT));
+    let mut server = start(&db, &["serve", "--strava-webhook"], &mock);
+
+    let res = server.post_json("/strava/webhook", event(1));
+    assert_eq!(res.status, 500);
+    assert!(
+        server.log().contains("response body is larger than"),
+        "{}",
+        server.log()
+    );
+
+    // The same for the token requests.
+    seed_token(&db, "fake-access-0", now() - 10);
+    let res = server.post_json("/strava/webhook", event(1));
+    assert_eq!(res.status, 500);
+    assert!(server.is_running());
+    drop(server);
+
+    let server = start(&db, &["strava-auth"], &mock);
+    let res = server.get("/strava/auth/exchange_token?code=good-code");
+    assert_eq!(res.status, 500);
+    assert_eq!(
+        server.log().matches("response body is larger than").count(),
+        1
+    );
+
+    // An error's body is only read as far as the error message needs.
+    let mock = Mock::start(|_| Reply::Full {
+        status: 500,
+        headers: vec![],
+        body: vec![b'x'; 8 * 1024 * 1024],
+    });
+    let server = start(&db, &["strava-auth"], &mock);
+    let res = server.get("/strava/auth/exchange_token?code=good-code");
+    assert_eq!(res.status, 500);
+    assert!(server.log().len() < 16 * 1024, "{}", server.log().len());
+}

@@ -14,7 +14,7 @@ use zip::ZipArchive;
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{base_url, check_status, http_client, unwrap_response};
+use crate::external::{base_url, check_status, http_client, read_body, unwrap_response};
 
 const BASE_URL: &str = "https://personal.connectapi.garmin.com";
 
@@ -22,6 +22,10 @@ const BASE_URL: &str = "https://personal.connectapi.garmin.com";
 const BASE_URL_ENV: &str = "HOTPOT_GARMIN_URL";
 
 const PAGE_SIZE: usize = 100;
+
+/// The most that's read of an access token. A real one is a JWT of about a
+/// kilobyte.
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
 
 /// Summary fields we compute consistently internally.
 const SKIPPED_PROPERTIES: &[&str] = &[
@@ -149,7 +153,8 @@ impl GarminClient {
         })?;
 
         // The response body is the bare JWT, not a JSON object.
-        let access_token = res.text().await?.trim().to_string();
+        let access_token = read_body(res, MAX_TOKEN_BYTES).await?;
+        let access_token = String::from_utf8_lossy(&access_token).trim().to_string();
 
         Ok(Self {
             http,
@@ -213,7 +218,8 @@ impl GarminClient {
             .send()
             .await?;
 
-        let bytes = check_status(res).await?.bytes().await?;
+        let res = check_status(res).await?;
+        let bytes = read_body(res, activity::MAX_ACTIVITY_BYTES as usize).await?;
         extract_activity_file(&bytes)
     }
 
@@ -300,13 +306,23 @@ fn extract_activity_file(zip_bytes: &[u8]) -> Result<(String, Vec<u8>)> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         let name = entry.name()?.into_owned();
 
         // Check if this is a file we can parse, return the first one we can
         if activity::get_file_type(&name).is_some() {
+            // The size in the archive's directory is whatever the archive
+            // says it is, so count what comes out instead.
             let mut buf = vec![];
-            entry.read_to_end(&mut buf)?;
+            entry
+                .take(activity::MAX_ACTIVITY_BYTES + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() as u64 > activity::MAX_ACTIVITY_BYTES {
+                return Err(anyhow!(
+                    "{name} is larger than {} bytes",
+                    activity::MAX_ACTIVITY_BYTES
+                ));
+            }
 
             return Ok((name, buf));
         }

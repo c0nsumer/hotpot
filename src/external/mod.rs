@@ -51,19 +51,61 @@ pub(crate) fn base_url(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// The most that's read of a JSON response. The largest real ones, a page of
+/// Garmin's activity list or a Strava activity with every lap and segment,
+/// are a few hundred kilobytes.
+pub(crate) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most that's read of the body of a failed request, for the error
+/// message.
+const MAX_ERROR_BYTES: usize = 2048;
+
+/// Read a response body of at most `max` bytes. A longer one is an error, so
+/// that a service can't have hotpot hold a body of any size in memory.
+pub(crate) async fn read_body(mut res: Response, max: usize) -> Result<Vec<u8>> {
+    let too_large = || anyhow!("response body is larger than {max} bytes");
+
+    if res.content_length().is_some_and(|len| len > max as u64) {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Pass a successful HTTP response through, or turn a non-2xx status into an
-/// error that includes the response body.
-pub(crate) async fn check_status(res: Response) -> Result<Response> {
+/// error that includes the start of the response body.
+pub(crate) async fn check_status(mut res: Response) -> Result<Response> {
     if !res.status().is_success() {
         let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+
+        let mut body = Vec::new();
+        while body.len() < MAX_ERROR_BYTES
+            && let Ok(Some(chunk)) = res.chunk().await
+        {
+            body.extend_from_slice(&chunk);
+        }
+        body.truncate(MAX_ERROR_BYTES);
+        let body = String::from_utf8_lossy(&body);
+
         return Err(anyhow!("HTTP request failed with status {status}: {body}"));
     }
     Ok(res)
 }
 
-/// Deserialize a JSON response body, erroring (with the body) on a non-2xx
-/// status.
+/// Deserialize a JSON response body, erroring (with the start of the body) on
+/// a non-2xx status.
 pub(crate) async fn unwrap_response<T: DeserializeOwned>(res: Response) -> Result<T> {
-    Ok(check_status(res).await?.json().await?)
+    let res = check_status(res).await?;
+    let url = res.url().clone();
+    let body = read_body(res, MAX_JSON_BYTES).await?;
+
+    serde_json::from_slice(&body)
+        .map_err(|e| anyhow!("error decoding response body for url ({url}): {e}"))
 }

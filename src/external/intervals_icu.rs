@@ -11,7 +11,7 @@ use time::{Date, OffsetDateTime};
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{base_url, check_status, http_client, unwrap_response};
+use crate::external::{base_url, check_status, http_client, read_body, unwrap_response};
 
 const BASE_URL: &str = "https://intervals.icu/api/v1";
 
@@ -193,7 +193,7 @@ impl IntervalsIcuClient {
             .and_then(content_disposition_filename)
             .ok_or_else(|| anyhow!("no filename in Content-Disposition for activity {id}"))?;
 
-        let bytes = res.bytes().await?.to_vec();
+        let bytes = read_body(res, activity::MAX_ACTIVITY_BYTES as usize).await?;
         Ok((filename, bytes))
     }
 }
