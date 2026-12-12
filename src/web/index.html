@@ -231,13 +231,6 @@
             light: { basemap: "positron", color: "rust" },
         };
 
-        const map = new maplibregl.Map({
-            container: "map",
-            style: `https://tiles.openfreemap.org/styles/${themeDefaults[currentTheme()].basemap}`,
-            center: [0, 0],
-            hash: "map",
-        });
-
         const nodes = {
             copyGradient: document.getElementById("copy-gradient"),
             presetSelect: document.getElementById("preset-select"),
@@ -370,7 +363,11 @@
                 nodes.rasterUrl.style.display = display;
                 nodes.basemapNameRow.style.display = display;
             })
-            .watch(["$styleUrl"], ({ $styleUrl }) => map.setStyle($styleUrl))
+            .watch(["$styleUrl"], ({ $styleUrl }) => {
+                // The map is created with the first style
+                if (styleFromOptions) map.setStyle($styleUrl);
+                styleFromOptions = true;
+            })
             .watch(["$layers", "size"], () => updateMapLayers())
             .watch(["$queryString"], async ({ $queryString }) => {
                 const { div } = createElement;
@@ -422,6 +419,14 @@
                     ...rest,
                 ]);
             });
+
+        let styleFromOptions = false;
+        const map = new maplibregl.Map({
+            container: "map",
+            style: options.$styleUrl,
+            center: [0, 0],
+            hash: "map",
+        });
 
         const layerInputKeys = ["after", "before", "filter"];
         const layerInput = (key) => document.getElementById(key);
