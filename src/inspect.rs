@@ -140,12 +140,12 @@ fn find_nearby_activities(
     let mut rows = stmt.query(params.as_slice())?;
 
     while let Some(row) = rows.next()? {
-        let tile = Tile::new(row.get_unwrap(0), row.get_unwrap(1), z);
+        let tile = Tile::new(row.get(0)?, row.get(1)?, z);
         let encoded_coords = row
             .get_ref(2)?
             .as_bytes()
             .map_err(|_| anyhow!("expected blob for tile coordinates"))?;
-        let activity_id = row.get_unwrap(3);
+        let activity_id = row.get(3)?;
 
         if nearby_activities.contains(&activity_id) {
             continue;
@@ -212,7 +212,7 @@ fn load_activity_geojson(
     let mut rows = stmt.query(params![tile_zoom, ids])?;
 
     while let Some(row) = rows.next()? {
-        let activity_id: i64 = row.get_unwrap(0);
+        let activity_id: i64 = row.get(0)?;
 
         // Moving to next activity, commit current one
         if let Some(ref feat) = curr
@@ -221,20 +221,23 @@ fn load_activity_geojson(
             features.extend(curr.take_if(|f| !f.geometry.coordinates.is_empty()));
         }
 
-        let feature = curr.get_or_insert_with(|| Feature {
-            kind: "Feature",
-            id: activity_id,
-            geometry: MultiLineString {
-                kind: "MultiLineString",
-                coordinates: vec![],
-            },
-            properties: FeatureProperties {
-                title: row.get_unwrap(1),
-                start_time: row.get_unwrap(2),
-                total_distance: row.get_unwrap(3),
-                elevation_gain: row.get_unwrap(4),
-            },
-        });
+        let feature = match curr {
+            Some(ref mut feature) => feature,
+            None => curr.insert(Feature {
+                kind: "Feature",
+                id: activity_id,
+                geometry: MultiLineString {
+                    kind: "MultiLineString",
+                    coordinates: vec![],
+                },
+                properties: FeatureProperties {
+                    title: row.get(1)?,
+                    start_time: row.get(2)?,
+                    total_distance: row.get(3)?,
+                    elevation_gain: row.get(4)?,
+                },
+            }),
+        };
 
         let Some(encoded_coords) = row
             .get_ref(7)?
@@ -244,7 +247,7 @@ fn load_activity_geojson(
             continue;
         };
 
-        let tile = Tile::new(row.get_unwrap(5), row.get_unwrap(6), tile_zoom);
+        let tile = Tile::new(row.get(5)?, row.get(6)?, tile_zoom);
         let coordinates = &mut feature.geometry.coordinates;
 
         let mut seg = vec![];

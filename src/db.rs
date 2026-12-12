@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use geo::LineString;
 use geo_types::Coord;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -348,8 +348,8 @@ impl Config {
         let mut rows = stmt.query([])?;
 
         while let Some(row) = rows.next()? {
-            let key: String = row.get_unwrap(0);
-            let value: String = row.get_unwrap(1);
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
 
             match key.as_str() {
                 "zoom_levels" => cfg.zoom_levels = serde_json::from_str(&value)?,
@@ -566,13 +566,13 @@ impl Database {
         let mut rows = stmt.query(&params[..])?;
         while let Some(row) = rows.next()? {
             info.push(ActivityInfo {
-                file_name: row.get_unwrap(0),
-                title: row.get_unwrap(1),
-                start_time: row.get_unwrap(2),
-                properties: serde_json::from_str(&row.get_unwrap::<_, String>(3))
-                    .expect("activity `properties` should contain valid JSON"),
-                created_at: row.get_unwrap(4),
-                tile_count: row.get_unwrap(5),
+                file_name: row.get(0)?,
+                title: row.get(1)?,
+                start_time: row.get(2)?,
+                properties: serde_json::from_str(&row.get::<_, String>(3)?)
+                    .context("activity `properties` is not a JSON object")?,
+                created_at: row.get(4)?,
+                tile_count: row.get(5)?,
             });
         }
 
@@ -629,11 +629,11 @@ impl Database {
 
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let count: usize = row.get_unwrap(1);
-            let types_raw: String = row.get_unwrap(2);
+            let count: usize = row.get(1)?;
+            let types_raw: String = row.get(2)?;
             let mut types: Vec<_> = types_raw.split(',').map(String::from).collect();
             types.sort();
-            properties.insert(row.get_unwrap(0), PropertyStats { count, types });
+            properties.insert(row.get(0)?, PropertyStats { count, types });
         }
 
         Ok(properties)
@@ -1398,6 +1398,42 @@ mod tests {
             // The connection pool's own timeout is 30 seconds.
             let elapsed = started.elapsed();
             assert!(elapsed.as_secs() < 10, "{}: {elapsed:?}", path.display());
+        }
+    }
+
+    #[test]
+    fn test_unreadable_rows_are_errors() {
+        // Each statement leaves a row that some reader can't make sense of.
+        // That used to be a panic.
+        let damage = [
+            "UPDATE activities SET start_time = 'not a date'",
+            "UPDATE activities SET start_time = 1600000000",
+            "UPDATE activities SET title = x'fffe'",
+            "UPDATE activities SET file = x'fffe'",
+            "UPDATE activities SET properties = jsonb('[1, 2]')",
+            "UPDATE activities SET properties = jsonb('\"text\"')",
+            "UPDATE config SET key = x'fffe' WHERE key = 'trim_dist'",
+        ];
+
+        for sql in damage {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite3");
+            let db = Database::new(&path).unwrap();
+
+            let conn = db.connection().unwrap();
+            insert(&conn, "a.gpx", &json!({"activity_type": "cycling"}));
+            assert_eq!(
+                db.activity_info(&ActivityFilter::default()).unwrap().len(),
+                1
+            );
+            assert_eq!(conn.execute(sql, []).unwrap(), 1, "{sql}");
+
+            let results = [
+                db.activity_info(&ActivityFilter::default()).is_err(),
+                db.count_properties().is_err(),
+                db.load_config().is_err(),
+            ];
+            assert!(results.contains(&true), "{sql}: {results:?}");
         }
     }
 }

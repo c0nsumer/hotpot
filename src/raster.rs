@@ -617,7 +617,7 @@ pub fn rasterize_tile(
     let (mut stmt, params) = prepare_activities_query(&conn, filter, &bounds)?;
     let mut rows = stmt.query(params.as_slice())?;
     while let Some(row) = rows.next()? {
-        let source_tile = Tile::new(row.get_unwrap(0), row.get_unwrap(1), row.get_unwrap(2));
+        let source_tile = Tile::new(row.get(0)?, row.get(1)?, row.get(2)?);
 
         let bytes = row
             .get_ref(3)?

@@ -562,10 +562,7 @@ fn command_activity_info(global: GlobalOpts, args: ActivitiesCmdArgs) -> Result<
         println!("{}", num_activities);
     } else {
         for info in db.activity_info(&filter)? {
-            println!(
-                "{}",
-                serde_json::to_string(&info).expect("ActivityStat should serialize to JSON")
-            );
+            println!("{}", serde_json::to_string(&info)?);
         }
     }
     Ok(())
