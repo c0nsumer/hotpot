@@ -433,6 +433,12 @@ impl FromStr for Tile {
 pub struct TileActivityMask(Vec<(i32, i32, i32)>);
 
 impl TileActivityMask {
+    /// True if there is nothing to hide in this tile's view.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Check if a point should be hidden (is within any mask).
     #[inline]
     pub fn is_hidden(&self, x: i32, y: i32) -> bool {
