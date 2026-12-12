@@ -667,6 +667,10 @@ class ActivityInspector {
             signal: request.signal,
           });
 
+          // A layer whose filter the server refuses has nothing to list.
+          // The settings panel already shows what is wrong with it.
+          if (res.status === 400) return EMPTY_COLLECTION;
+
           if (!res.ok) {
             throw new Error(await res.text());
           }
