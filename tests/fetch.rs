@@ -1,0 +1,791 @@
+//! End-to-end tests of `hotpot fetch` and `POST /fetch/{source}`, with the
+//! hotpot binary talking to mocks of the Garmin and intervals.icu APIs on
+//! 127.0.0.1.
+
+mod support;
+
+use std::path::Path;
+use std::process::Output;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::*;
+use tempfile::tempdir;
+
+const GARMIN_KEY: &str = "fake-garmin-key-1234";
+const GARMIN_JWT: &str = "fake-garmin-jwt-5678";
+const ICU_KEY: &str = "fake-icu-key-9abc";
+
+const TOKEN_PATH: &str = "/personalapitoken-service/personal-api/personal-api-key/token";
+const LIST_PATH: &str = "/activitylist-service/activities/search/activities";
+const DOWNLOAD_PATH: &str = "/download-service/files/activity/";
+
+fn assert_no_secrets(text: &str, what: &str) {
+    for secret in [
+        GARMIN_KEY,
+        GARMIN_JWT,
+        ICU_KEY,
+        "ZmFrZS1pY3U",
+        "QVBJX0tFWTpmYWtl",
+    ] {
+        assert!(!text.contains(secret), "{what} contains {secret}:\n{text}");
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// One entry of Garmin's activity list.
+fn garmin_activity(id: u64, type_key: &str) -> Value {
+    json!({
+        "activityId": id,
+        "activityName": format!("Garmin {id}"),
+        "activityType": { "typeId": 2, "typeKey": type_key, "parentTypeId": 17 },
+        "eventType": { "typeId": 9, "typeKey": "uncategorized" },
+        "distance": 3856.78,
+        "duration": 830.1,
+        "startLatitude": 47.0,
+        "startLongitude": 8.5,
+        "ownerId": 1,
+        "ownerDisplayName": "athlete",
+        "calories": 94.0,
+        "beginTimestamp": 1772359200000u64 + id * 86_400_000,
+        "manufacturer": "GARMIN",
+    })
+}
+
+/// The file Garmin has for an activity: a short track whose place and time
+/// depend on the id, so that no two are the same.
+fn track_for(id: u64) -> String {
+    gpx(
+        10.0 + (id % 600) as f64 * 0.1,
+        8.5,
+        6,
+        &format!("2026-03-{:02}T{:02}:00:00Z", 1 + id % 28, id / 28 % 24),
+    )
+}
+
+struct Garmin {
+    /// The whole activity list. The mock pages through it.
+    activities: Vec<Value>,
+    /// What the download endpoint answers. `None` is the zipped track.
+    download: Box<dyn Fn(u64) -> Option<Reply> + Send + Sync>,
+}
+
+fn garmin_mock(garmin: Garmin) -> Mock {
+    Mock::start(move |req| {
+        if req.path() == TOKEN_PATH {
+            return if req.method == "POST"
+                && req.header("authorization") == Some(&format!("ApiKey {GARMIN_KEY}"))
+            {
+                Reply::status(200, &format!("{GARMIN_JWT}\n"))
+            } else {
+                Reply::status(401, "bad key")
+            };
+        }
+
+        if req.header("authorization") != Some(&format!("Bearer {GARMIN_JWT}")) {
+            return Reply::status(401, "bad token");
+        }
+
+        if req.path() == LIST_PATH {
+            let start: usize = req.query("start").unwrap().parse().unwrap();
+            let limit: usize = req.query("limit").unwrap().parse().unwrap();
+            let page: Vec<&Value> = garmin.activities.iter().skip(start).take(limit).collect();
+            return Reply::json(json!(page));
+        }
+
+        if let Some(id) = req.path().strip_prefix(DOWNLOAD_PATH) {
+            let id: u64 = id.parse().unwrap();
+            return (garmin.download)(id).unwrap_or_else(|| {
+                Reply::bytes(zip_of(
+                    &format!("{id}_ACTIVITY.gpx"),
+                    track_for(id).as_bytes(),
+                ))
+            });
+        }
+
+        Reply::status(404, "not mocked")
+    })
+}
+
+fn fetch_garmin(db: &Path, mock: &Mock, args: &[&str]) -> (Output, bool) {
+    let url = mock.url();
+    let mut cmd = hotpot(
+        db,
+        &[("GARMIN_API_KEY", GARMIN_KEY), ("HOTPOT_GARMIN_URL", &url)],
+    );
+    cmd.arg("fetch").args(args).arg("garmin");
+    run(cmd, Duration::from_secs(120))
+}
+
+fn fetch_icu(db: &Path, mock: &Mock, args: &[&str]) -> (Output, bool) {
+    let url = format!("{}/api/v1", mock.url());
+    let mut cmd = hotpot(
+        db,
+        &[
+            ("INTERVALS_ICU_API_KEY", ICU_KEY),
+            ("HOTPOT_INTERVALS_ICU_URL", &url),
+        ],
+    );
+    cmd.arg("fetch").args(args).arg("intervals-icu");
+    run(cmd, Duration::from_secs(120))
+}
+
+struct Icu {
+    /// `(list entry, metadata)` for each activity.
+    activities: Vec<(Value, Value)>,
+    /// What the file endpoint answers. `None` is the track as a GPX file.
+    file: Box<dyn Fn(&str) -> Option<Reply> + Send + Sync>,
+}
+
+/// An activity as intervals.icu lists it, and its metadata. `n` picks the
+/// track, as for [`track_for`].
+fn icu_activity(id: &str, kind: &str) -> (Value, Value) {
+    (
+        json!({ "id": id, "source": "UPLOAD", "strava_id": null, "external_id": null }),
+        json!({
+            "id": id,
+            "name": format!("Icu {id}"),
+            "type": kind,
+            "start_date": "2026-03-01T10:00:00Z",
+            "distance": 3055.5,
+            "trainer": false,
+            "icu_ftp": 275,
+        }),
+    )
+}
+
+fn icu_track_number(id: &str) -> u64 {
+    id.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(0)
+}
+
+fn icu_mock(icu: Icu) -> Mock {
+    Mock::start(move |req| {
+        // "API_KEY:fake-icu-key-9abc"
+        if req.header("authorization") != Some("Basic QVBJX0tFWTpmYWtlLWljdS1rZXktOWFiYw==") {
+            return Reply::status(401, "bad key");
+        }
+        let Some(path) = req.path().strip_prefix("/api/v1") else {
+            return Reply::status(404, "not mocked");
+        };
+
+        if path == "/athlete/0/activities" {
+            let list: Vec<&Value> = icu.activities.iter().map(|(entry, _)| entry).collect();
+            return Reply::json(json!(list));
+        }
+
+        if let Some(rest) = path.strip_prefix("/activity/") {
+            let (id, is_file) = match rest.strip_suffix("/file") {
+                Some(id) => (id, true),
+                None => (rest, false),
+            };
+            let Some((_, meta)) = icu.activities.iter().find(|(entry, _)| entry["id"] == id) else {
+                return Reply::status(404, "no such activity");
+            };
+            if !is_file {
+                return Reply::json(meta);
+            }
+            return (icu.file)(id).unwrap_or_else(|| {
+                Reply::bytes(track_for(icu_track_number(id)).into_bytes()).with_header(
+                    "Content-Disposition",
+                    &format!("attachment; filename=\"{id}.gpx\""),
+                )
+            });
+        }
+
+        Reply::status(404, "not mocked")
+    })
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The paths of the requests a mock got from `from` on, less the ones for a
+/// token.
+fn targets(mock: &Mock, from: usize) -> Vec<String> {
+    mock.requests()[from..]
+        .iter()
+        .filter(|r| r.path() != TOKEN_PATH)
+        .map(|r| r.target.clone())
+        .collect()
+}
+
+fn downloads(mock: &Mock) -> Vec<String> {
+    mock.requests()
+        .iter()
+        .filter_map(|r| r.path().strip_prefix(DOWNLOAD_PATH).map(str::to_string))
+        .collect()
+}
+
+/// The date `days` days ago, as the services are asked for it.
+fn days_ago(days: i64) -> String {
+    let date = time::OffsetDateTime::now_utc().date() - time::Duration::days(days);
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        date.month() as u8,
+        date.day()
+    )
+}
+
+fn integrity_check(db: &Path) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+}
+
+#[test]
+fn garmin_fetch_pages_through_the_window() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    // Three pages. Three of the activities have no track to download.
+    let mut activities: Vec<Value> = (1..=203).map(|id| garmin_activity(id, "cycling")).collect();
+    activities[10] = garmin_activity(11, "virtual_ride");
+    activities[11] = garmin_activity(12, "indoor_cycling");
+    activities[12]
+        .as_object_mut()
+        .unwrap()
+        .remove("startLatitude");
+    let mock = garmin_mock(Garmin {
+        activities,
+        download: Box::new(|_| None),
+    });
+
+    let (out, _) = fetch_garmin(&db, &mock, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(stdout(&out), "Fetched 200 new activities from Garmin");
+    assert_no_secrets(&text(&out), "the output");
+
+    let window = days_ago(30);
+    let lists: Vec<String> = targets(&mock, 0)
+        .into_iter()
+        .filter(|t| t.starts_with(LIST_PATH))
+        .collect();
+    assert_eq!(
+        lists,
+        [0, 100, 200]
+            .map(|start| format!("{LIST_PATH}?startDate={window}&start={start}&limit=100"))
+    );
+
+    let stored = stored_files(&db);
+    assert_eq!(stored.len(), 200);
+    assert_eq!(downloads(&mock).len(), 200);
+    for skipped in ["garmin:11", "garmin:12", "garmin:13"] {
+        assert!(!stored.contains(&skipped.to_string()));
+    }
+
+    // The list entry's name, time, and type are stored with the track.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (title, start, props): (String, String, String) = conn
+        .query_row(
+            "SELECT title, start_time, json(properties) FROM activities WHERE file = 'garmin:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(title, "Garmin 1");
+    assert!(start.starts_with("2026-03-02"), "{start}");
+    let props: Value = serde_json::from_str(&props).unwrap();
+    assert_eq!(props["activity_type"], "cycling");
+    assert_eq!(props["manufacturer"], "GARMIN");
+    assert!(props.get("ownerDisplayName").is_none());
+
+    // A second run finds everything already there, and downloads nothing.
+    let before = mock.requests().len();
+    let (out, _) = fetch_garmin(&db, &mock, &["--lookback", "7"]);
+    assert_eq!(stdout(&out), "Fetched 0 new activities from Garmin");
+    let window = days_ago(7);
+    assert_eq!(
+        targets(&mock, before),
+        [0, 100, 200]
+            .map(|start| format!("{LIST_PATH}?startDate={window}&start={start}&limit=100"))
+    );
+
+    // The window never starts before the configured cutoff.
+    let cutoff = days_ago(3);
+    conn.execute(
+        "INSERT OR REPLACE INTO config (key, value) VALUES ('fetch_cutoff', ?)",
+        [&cutoff],
+    )
+    .unwrap();
+    let before = mock.requests().len();
+    fetch_garmin(&db, &mock, &["--lookback", "3650"]);
+    assert_eq!(mock.requests()[before + 1].query("startDate"), Some(cutoff));
+
+    integrity_check(&db);
+}
+
+#[test]
+fn fetch_lookback_option_is_checked() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    let mock = garmin_mock(Garmin {
+        activities: vec![],
+        download: Box::new(|_| None),
+    });
+
+    for lookback in ["0", "3651", "-1", "4294967295", "many"] {
+        let (out, _) = fetch_garmin(&db, &mock, &["--lookback", lookback]);
+        assert_eq!(out.status.code(), Some(2), "--lookback {lookback}");
+    }
+    assert_eq!(mock.requests().len(), 0);
+}
+
+/// The same activity reaches hotpot from two services. It's stored once,
+/// whichever service is asked first.
+#[test]
+fn activity_from_two_sources_is_stored_once() {
+    let dir = tempdir().unwrap();
+
+    let icu = || {
+        // i1 says it came from Garmin's activity 1. i2 is the same recording
+        // as Garmin's activity 2, with nothing to say so. i3 is only here.
+        let mut from_garmin = icu_activity("i1", "Ride");
+        for part in [&mut from_garmin.0, &mut from_garmin.1] {
+            part["source"] = json!("GARMIN_CONNECT");
+            part["external_id"] = json!("1");
+        }
+        let mut other = icu_activity("i300", "Run");
+        other.1["start_date"] = json!("2026-03-21T10:00:00Z");
+        // Activities synced from Strava can't be downloaded, and virtual
+        // ones aren't wanted.
+        let mut from_strava = icu_activity("i50", "Ride");
+        from_strava.0["source"] = json!("STRAVA");
+        let mut on_trainer = icu_activity("i61", "Ride");
+        on_trainer.1["trainer"] = json!(true);
+
+        icu_mock(Icu {
+            activities: vec![
+                from_garmin,
+                icu_activity("i2", "Ride"),
+                other,
+                from_strava,
+                icu_activity("i60", "VirtualRide"),
+                on_trainer,
+            ],
+            file: Box::new(|_| None),
+        })
+    };
+    let garmin = || {
+        garmin_mock(Garmin {
+            activities: (1..=4).map(|id| garmin_activity(id, "cycling")).collect(),
+            download: Box::new(|_| None),
+        })
+    };
+    let dup = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+    // intervals.icu first.
+    let db = dir.path().join("icu_first.sqlite3");
+    let (icu_mock, garmin_mock) = (icu(), garmin());
+
+    let (out, _) = fetch_icu(&db, &icu_mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 3 new activities from intervals.icu");
+    assert_eq!(
+        stored_files(&db),
+        ["intervals_icu:i1", "intervals_icu:i2", "intervals_icu:i300"]
+    );
+    let asked: Vec<String> = targets(&icu_mock, 0);
+    assert_eq!(
+        asked[0],
+        format!(
+            "/api/v1/athlete/0/activities?oldest={}&fields=id%2Cstrava_id%2Csource%2Cexternal_id",
+            days_ago(30)
+        )
+    );
+    assert!(!asked.iter().any(|t| t.contains("i50")), "{asked:?}");
+    assert!(
+        !asked
+            .iter()
+            .any(|t| t.contains("i60/file") || t.contains("i61/file"))
+    );
+    assert_no_secrets(&text(&out), "the output");
+
+    let (out, _) = fetch_garmin(&db, &garmin_mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 2 new activities from Garmin");
+    assert_eq!(
+        stored_files(&db),
+        [
+            "intervals_icu:i1",
+            "intervals_icu:i2",
+            "intervals_icu:i300",
+            "garmin:3",
+            "garmin:4"
+        ]
+    );
+    // Activity 1 is known by its id, and isn't even downloaded. Activity 2
+    // is known by its content, once it has been.
+    assert_eq!(downloads(&garmin_mock), ["2", "3", "4"]);
+    assert_eq!(duplicate_files(&db), [dup("garmin:2", "intervals_icu:i2")]);
+
+    // From then on a duplicate isn't downloaded again.
+    let (out, _) = fetch_garmin(&db, &garmin_mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 0 new activities from Garmin");
+    assert_eq!(downloads(&garmin_mock).len(), 3);
+    let before = icu_mock.requests().len();
+    let (out, _) = fetch_icu(&db, &icu_mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 0 new activities from intervals.icu");
+    assert!(
+        !targets(&icu_mock, before)
+            .iter()
+            .any(|t| t.ends_with("/file"))
+    );
+
+    // Garmin first.
+    let db = dir.path().join("garmin_first.sqlite3");
+    let (icu_mock, garmin_mock) = (icu(), garmin());
+
+    let (out, _) = fetch_garmin(&db, &garmin_mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 4 new activities from Garmin");
+    let (out, _) = fetch_icu(&db, &icu_mock, &[]);
+    assert_eq!(stdout(&out), "Fetched 1 new activities from intervals.icu");
+    assert_eq!(
+        stored_files(&db),
+        [
+            "garmin:1",
+            "garmin:2",
+            "garmin:3",
+            "garmin:4",
+            "intervals_icu:i300"
+        ]
+    );
+    assert_eq!(duplicate_files(&db), [dup("intervals_icu:i2", "garmin:2")]);
+    let asked = targets(&icu_mock, 0);
+    assert!(
+        !asked.iter().any(|t| t.contains("/activity/i1")),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn fetch_without_credentials_fails() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    for (source, variable) in [
+        ("garmin", "GARMIN_API_KEY"),
+        ("intervals-icu", "INTERVALS_ICU_API_KEY"),
+    ] {
+        for env in [&[][..], &[(variable, "")]] {
+            let mut cmd = hotpot(&db, env);
+            cmd.args(["fetch", source]);
+            let (out, _) = run(cmd, Duration::from_secs(60));
+            assert_eq!(out.status.code(), Some(1));
+            assert!(
+                text(&out).contains(&format!("{variable} environment variable is not set")),
+                "{}",
+                text(&out)
+            );
+        }
+    }
+
+    // A key the service refuses.
+    let mock = Mock::start(|_| Reply::status(401, "who are you?"));
+    let (out, _) = fetch_garmin(&db, &mock, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out).contains("did your key expire?"),
+        "{}",
+        text(&out)
+    );
+    assert_no_secrets(&text(&out), "the output");
+    assert_eq!(mock.requests().len(), 1);
+
+    let (out, _) = fetch_icu(&db, &mock, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("401 Unauthorized"), "{}", text(&out));
+    assert_no_secrets(&text(&out), "the output");
+}
+
+/// A listing which can't be had is an error, and leaves what's stored alone.
+#[test]
+fn failed_listing_is_an_error() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let good = garmin_mock(Garmin {
+        activities: (1..=3).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(|_| None),
+    });
+    let (out, _) = fetch_garmin(&db, &good, &[]);
+    assert_eq!(stdout(&out), "Fetched 3 new activities from Garmin");
+
+    let page = |n: u64| -> Vec<Value> {
+        (1..=n)
+            .map(|id| garmin_activity(100 + id, "cycling"))
+            .collect()
+    };
+    let cases: Vec<(&str, Box<dyn Fn(&Req) -> Reply + Send + Sync>)> = vec![
+        ("403", Box::new(|_| Reply::status(403, "Forbidden"))),
+        (
+            "429",
+            Box::new(|_| {
+                Reply::status(429, "Too Many Requests").with_header("Retry-After", "3600")
+            }),
+        ),
+        ("500", Box::new(|_| Reply::status(500, "<html>oops</html>"))),
+        ("invalid JSON", Box::new(|_| Reply::json("[{"))),
+        (
+            "not a list",
+            Box::new(|_| Reply::json(r#"{"error":"nope"}"#)),
+        ),
+        (
+            "HTML",
+            Box::new(|_| Reply::status(200, "<html>log in</html>")),
+        ),
+        ("empty", Box::new(|_| Reply::status(200, ""))),
+        (
+            "truncated",
+            Box::new(|_| {
+                Reply::Raw(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n[{\"activityId\": 1".to_vec(),
+                )
+            }),
+        ),
+        ("closed", Box::new(|_| Reply::Raw(Vec::new()))),
+        // The second page fails, after a good first one.
+        (
+            "second page",
+            Box::new(move |req| {
+                if req.query("start").as_deref() == Some("0") {
+                    Reply::json(json!(page(100)))
+                } else {
+                    Reply::status(500, "oops")
+                }
+            }),
+        ),
+    ];
+
+    for (name, list) in cases {
+        let mock = Mock::start(move |req| match req.path() {
+            TOKEN_PATH => Reply::status(200, GARMIN_JWT),
+            LIST_PATH => list(req),
+            _ => Reply::status(404, "not mocked"),
+        });
+
+        let (out, finished) = fetch_garmin(&db, &mock, &[]);
+        assert!(finished, "{name}");
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", text(&out));
+        assert_eq!(stdout(&out), "", "{name}");
+        assert!(!text(&out).contains("panicked"), "{name}: {}", text(&out));
+        assert_no_secrets(&text(&out), name);
+        assert_eq!(downloads(&mock).len(), 0, "{name}");
+
+        // intervals.icu's listing, answered the same way.
+        if name != "second page" {
+            let (out, finished) = fetch_icu(&db, &mock, &[]);
+            assert!(finished, "{name}");
+            assert_eq!(out.status.code(), Some(1), "{name}: {}", text(&out));
+            assert_no_secrets(&text(&out), name);
+        }
+    }
+
+    assert_eq!(stored_files(&db), ["garmin:1", "garmin:2", "garmin:3"]);
+    integrity_check(&db);
+
+    // And the next good run works as ever.
+    let (out, _) = fetch_garmin(&db, &good, &[]);
+    assert_eq!(stdout(&out), "Fetched 0 new activities from Garmin");
+}
+
+/// Odd values in Garmin's list don't keep an activity from being stored.
+#[test]
+fn garmin_absurd_list_values() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let mut activities: Vec<Value> = (1..=6).map(|id| garmin_activity(id, "cycling")).collect();
+    activities[0]["beginTimestamp"] = json!(i64::MAX);
+    activities[1]["beginTimestamp"] = json!(i64::MIN);
+    activities[2]["beginTimestamp"] = Value::Null;
+    activities[3]["activityName"] = Value::Null;
+    activities[4]["startLatitude"] = json!(1e300);
+    activities[5]["activityType"] = Value::Null;
+    let mock = garmin_mock(Garmin {
+        activities,
+        download: Box::new(|_| None),
+    });
+
+    let (out, _) = fetch_garmin(&db, &mock, &[]);
+    assert_eq!(
+        stdout(&out),
+        "Fetched 6 new activities from Garmin",
+        "{}",
+        text(&out)
+    );
+
+    // Without a usable time in the list, the time is the file's.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let start: String = conn
+        .query_row(
+            "SELECT start_time FROM activities WHERE file = 'garmin:1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(start.starts_with("2026-03-02 00:00:00"), "{start}");
+}
+
+#[test]
+fn fetch_endpoint_needs_the_flag_the_source_and_the_token() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let garmin = garmin_mock(Garmin {
+        activities: (1..=3).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(|_| None),
+    });
+    let icu = icu_mock(Icu {
+        activities: vec![icu_activity("i300", "Run")],
+        file: Box::new(|_| None),
+    });
+    let garmin_url = garmin.url();
+    let icu_url = format!("{}/api/v1", icu.url());
+    let garmin_env = [
+        ("GARMIN_API_KEY", GARMIN_KEY),
+        ("HOTPOT_GARMIN_URL", garmin_url.as_str()),
+    ];
+
+    // Without `--fetch` there's no such route.
+    let server = Server::start(&db, &["serve"], &garmin_env).unwrap();
+    assert_eq!(server.post("/fetch/garmin", &[], "").status, 404);
+    drop(server);
+
+    // With it, and no upload token set, anyone may ask.
+    let server = Server::start(&db, &["serve", "--fetch"], &garmin_env).unwrap();
+    assert_eq!(server.get("/fetch/garmin").status, 405);
+    for source in [
+        "strava",
+        "nowhere",
+        "intervals.icu",
+        "intervals-icu",
+        "..%2Fupload",
+    ] {
+        let res = server.post(&format!("/fetch/{source}"), &[], "");
+        assert_eq!(res.status, 404, "{source}");
+    }
+    for lookback in ["abc", "-1", "4294967296", "1.5"] {
+        let res = server.post(&format!("/fetch/garmin?lookback={lookback}"), &[], "");
+        assert_eq!(res.status, 400, "{lookback}");
+    }
+    assert_eq!(garmin.requests().len(), 0);
+
+    let res = server.post("/fetch/garmin?lookback=5", &[], "");
+    assert_eq!(
+        (res.status, res.text().as_str()),
+        (200, "ingested 3 activities")
+    );
+    assert_eq!(garmin.requests()[1].query("startDate"), Some(days_ago(5)));
+    let res = server.post("/fetch/garmin", &[], "");
+    assert_eq!(
+        (res.status, res.text().as_str()),
+        (200, "ingested 0 activities")
+    );
+    assert_eq!(server.get("/api/activity-count").text(), "3");
+    assert_no_secrets(&server.log(), "the log");
+    drop(server);
+
+    // With an upload token set, only its holder may.
+    let server = Server::start(
+        &db,
+        &["serve", "--fetch"],
+        &[
+            ("GARMIN_API_KEY", GARMIN_KEY),
+            ("HOTPOT_GARMIN_URL", &garmin_url),
+            ("INTERVALS_ICU_API_KEY", ICU_KEY),
+            ("HOTPOT_INTERVALS_ICU_URL", &icu_url),
+            ("HOTPOT_UPLOAD_TOKEN", "fake-upload-token"),
+        ],
+    )
+    .unwrap();
+    let before = garmin.requests().len();
+    for (authorization, status) in [
+        (None, 401),
+        (Some("Bearer wrong"), 401),
+        (Some("Bearer fake-upload-token-and-more"), 401),
+        (Some("Bearer fake-upload-toke"), 401),
+        (Some("Bearer "), 400),
+        (Some("Basic ZmFrZS11cGxvYWQtdG9rZW4="), 400),
+        (Some("fake-upload-token"), 400),
+    ] {
+        let headers: Vec<(&str, &str)> = authorization
+            .map(|a| ("Authorization", a))
+            .into_iter()
+            .collect();
+        for source in ["garmin", "intervals.icu", "nowhere"] {
+            let res = server.post(&format!("/fetch/{source}"), &headers, "");
+            assert_eq!(res.status, status, "{authorization:?}");
+            assert!(!res.text().contains("fake-upload-token"));
+        }
+    }
+    assert_eq!(garmin.requests().len(), before);
+    assert_eq!(icu.requests().len(), 0);
+
+    let token = [("Authorization", "Bearer fake-upload-token")];
+    let res = server.post("/fetch/garmin", &token, "");
+    assert_eq!(
+        (res.status, res.text().as_str()),
+        (200, "ingested 0 activities")
+    );
+    let res = server.post("/fetch/intervals.icu", &token, "");
+    assert_eq!(
+        (res.status, res.text().as_str()),
+        (200, "ingested 1 activities")
+    );
+    assert_eq!(server.post("/fetch/nowhere", &token, "").status, 404);
+
+    let log = server.log();
+    assert!(!log.contains("fake-upload-token"), "{log}");
+    assert_no_secrets(&log, "the log");
+    drop(server);
+
+    // A source without its key is as good as unknown.
+    let server = Server::start(&db, &["serve", "--fetch"], &[]).unwrap();
+    for source in ["garmin", "intervals.icu"] {
+        let res = server.post(&format!("/fetch/{source}"), &[], "");
+        assert_eq!(res.status, 404);
+        assert_eq!(
+            res.text(),
+            format!("unknown or unconfigured source: {source}")
+        );
+    }
+}
+
+/// When a service fails, the endpoint says so, and no more than that.
+#[test]
+fn fetch_endpoint_reports_a_failed_fetch() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let mock = Mock::start(|_| Reply::status(500, "the service's own words"));
+    let url = mock.url();
+    let mut server = Server::start(
+        &db,
+        &["serve", "--fetch"],
+        &[
+            ("GARMIN_API_KEY", GARMIN_KEY),
+            ("HOTPOT_GARMIN_URL", &url),
+            ("INTERVALS_ICU_API_KEY", ICU_KEY),
+            ("HOTPOT_INTERVALS_ICU_URL", &url),
+        ],
+    )
+    .unwrap();
+
+    for source in ["garmin", "intervals.icu"] {
+        let res = server.post(&format!("/fetch/{source}"), &[], "");
+        assert_eq!((res.status, res.text().as_str()), (500, "fetch failed"));
+    }
+    assert!(server.is_running());
+    assert_no_secrets(&server.log(), "the log");
+}
