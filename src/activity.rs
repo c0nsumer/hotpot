@@ -12,7 +12,7 @@ use csv::StringRecord;
 use fitparser::de::{DecodeOption, FitObject, FitStreamProcessor};
 use fitparser::profile::MesgNum;
 use flate2::read::GzDecoder;
-use geo::{Distance, Euclidean, MapCoords, Simplify};
+use geo::{Distance, Euclidean, MapCoords};
 use geo_types::{LineString, MultiLineString, Point};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use rusqlite::{OptionalExtension, params};
@@ -818,14 +818,15 @@ fn upsert_tx(
     let tile_size = config.tile_extent as f64;
     for (tile, line) in activity.clip_to_tiles(config).iter() {
         // Have to type-dance a bit because geo::Simplify requires f64
-        let simplified_line = line
-            .map_coords(|c| {
+        let simplified_line = simplify_line(
+            &line.map_coords(|c| {
                 // For reasons I cannot remember, we store tile activity data
                 // with inverted Y coordinates from the pixel data.
                 let flip_y = tile_size - c.y;
                 (c.x, flip_y).into()
-            })
-            .simplify(4.0);
+            }),
+            4.0,
+        );
 
         let coords = encode_line(&simplified_line)?;
         insert_tile.insert(params![activity_id, tile.z, tile.x, tile.y, coords])?;
@@ -834,6 +835,54 @@ fn upsert_tx(
     drop(insert_tile);
 
     Ok(activity_id)
+}
+
+/// Ramer-Douglas-Peucker simplification, keeping exactly the points that
+/// `geo::Simplify` keeps.
+///
+/// `geo` recurses once per split. A line which splits off one point at a time
+/// (a sawtooth of some 8,000 points within one tile is enough) goes deep
+/// enough to overflow the stack of the thread it runs on, which aborts the
+/// process. This keeps the ranges still to be split on the heap instead.
+fn simplify_line(line: &LineString<f64>, epsilon: f64) -> LineString<f64> {
+    let coords = &line.0;
+    if coords.len() <= 2 || epsilon <= 0.0 {
+        return line.clone();
+    }
+
+    let mut keep = vec![false; coords.len()];
+    keep[0] = true;
+    keep[coords.len() - 1] = true;
+
+    let mut ranges = vec![(0, coords.len() - 1)];
+    while let Some((first, last)) = ranges.pop() {
+        if last - first < 2 {
+            continue;
+        }
+
+        // The point furthest from the line between the ends. Of several
+        // equally far, the last one, as `geo` has it.
+        let chord = geo::Line::new(coords[first], coords[last]);
+        let mut farthest = (first, 0.0);
+        for (i, coord) in coords.iter().enumerate().take(last).skip(first + 1) {
+            let distance = Euclidean.distance(*coord, &chord);
+            if distance >= farthest.1 {
+                farthest = (i, distance);
+            }
+        }
+
+        if farthest.1 > epsilon {
+            keep[farthest.0] = true;
+            ranges.push((first, farthest.0));
+            ranges.push((farthest.0, last));
+        }
+    }
+
+    coords
+        .iter()
+        .zip(keep)
+        .filter_map(|(coord, keep)| keep.then_some(*coord))
+        .collect()
 }
 
 /// A start time as it's stored: in UTC, or not at all if it can't be written
@@ -1230,6 +1279,8 @@ pub fn import_path(
 
 #[cfg(test)]
 mod tests {
+    use geo::Simplify;
+
     use super::*;
 
     #[test]
@@ -1511,6 +1562,50 @@ mod tests {
             .unwrap();
         assert!(rows > 0);
         assert_eq!(short, 0, "{short} of {rows} rows have < 2 points");
+    }
+
+    #[test]
+    fn test_simplify_line_matches_geo() {
+        // A small fixed-seed generator, so the lines are the same every run.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |range: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % range
+        };
+
+        for case in 0..2000 {
+            let len = next(40) as usize;
+            // Tile pixel coordinates are whole numbers, which makes ties
+            // between equally far points common. Keep those in.
+            let spread = [4, 16, 2048][case % 3];
+            let line: LineString<f64> = (0..len)
+                .map(|_| (next(spread) as f64, next(spread) as f64))
+                .collect();
+
+            for epsilon in [0.0, 1.0, 4.0] {
+                assert_eq!(
+                    simplify_line(&line, epsilon),
+                    line.simplify(epsilon),
+                    "{line:?} at {epsilon}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_simplify_line_survives_a_long_sawtooth() {
+        // Every peak is as far from the line between the ends as every other,
+        // so each split takes off a single point. `geo::Simplify` overflows
+        // the stack on this.
+        let line: LineString<f64> = (0..12_000)
+            .map(|i| (f64::from(i) * 0.01, f64::from(i % 2) * 14.0))
+            .collect();
+
+        // Nearly every point is a corner, and kept.
+        let simplified = simplify_line(&line, 4.0);
+        assert!(simplified.0.len() > line.0.len() / 2);
     }
 
     #[test]
