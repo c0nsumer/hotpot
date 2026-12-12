@@ -25,7 +25,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::{DefaultOnFailure, TraceLayer};
 use tracing::Level;
 
-use crate::db::{ActivityFilter, Config as DbConfig, Database};
+use crate::db::{ActivityFilter, Config as DbConfig, Database, MAX_FETCH_LOOKBACK_DAYS};
+use crate::external::FetchSummary;
 use crate::external::garmin::{GarminAuth, GarminClient};
 use crate::external::intervals_icu::{IntervalsIcuAuth, IntervalsIcuClient};
 use crate::filter::PropertyFilter;
@@ -65,6 +66,8 @@ pub struct AppState {
     pub intervals_icu: Option<IntervalsIcuAuth>,
     pub garmin: Option<GarminAuth>,
     pub config: Config,
+    /// Held by the one fetch which is running. See [`fetch_source`].
+    pub fetch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Config {
@@ -174,6 +177,7 @@ impl Config {
                 strava,
                 intervals_icu: IntervalsIcuAuth::from_env(),
                 garmin: GarminAuth::from_env(),
+                fetch_lock: Arc::default(),
                 db: Arc::new(db),
                 db_config: Arc::new(db_config),
             });
@@ -793,7 +797,7 @@ struct FetchQueryParams {
 
 /// Fetch a single named source, ingesting any new activities. Returns `None` if
 /// the source is unknown or has no credentials configured.
-async fn run_fetch(state: &AppState, source: &str, lookback: u32) -> Option<Result<usize>> {
+async fn run_fetch(state: &AppState, source: &str, lookback: u32) -> Option<Result<FetchSummary>> {
     match source {
         "intervals.icu" => {
             let auth = state.intervals_icu.as_ref()?;
@@ -819,9 +823,30 @@ async fn fetch_source(
     }
 
     let lookback_days = params.lookback.unwrap_or(DEFAULT_FETCH_LOOKBACK_DAYS);
+    if lookback_days > MAX_FETCH_LOOKBACK_DAYS {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("lookback must be at most {MAX_FETCH_LOOKBACK_DAYS} days"),
+        );
+    }
+
+    // One fetch at a time. A fetch decides what's new before it downloads
+    // anything, so two which run together both download everything, and both
+    // count it as theirs. The second to arrive waits here, and then finds
+    // what the first one stored.
+    let _running = state.fetch_lock.lock().await;
 
     match run_fetch(&state, &source, lookback_days).await {
-        Some(Ok(n)) => (StatusCode::OK, format!("ingested {n} activities")),
+        Some(Ok(FetchSummary { added, failed: 0 })) => {
+            (StatusCode::OK, format!("ingested {added} activities"))
+        }
+        Some(Ok(FetchSummary { added, failed })) => {
+            tracing::error!("{source} fetch failed for {failed} activities");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ingested {added} activities, {failed} failed"),
+            )
+        }
         Some(Err(e)) => {
             tracing::error!("{source} fetch failed: {e}");
             (
@@ -854,13 +879,25 @@ async fn store_request_data(req: Request, next: Next) -> Response {
     res
 }
 
+/// A request's URI as it goes in the log. Strava's requests carry secrets in
+/// their query: the webhook's verify token, and the OAuth authorization code.
+/// So the query of anything under `/strava` is left out.
+fn loggable_uri(uri: &Uri) -> String {
+    let is_strava = uri.path() == "/strava" || uri.path().starts_with("/strava/");
+    if is_strava && uri.query().is_some() {
+        format!("{}?[redacted]", uri.path())
+    } else {
+        uri.to_string()
+    }
+}
+
 fn trace_request(res: &Response, latency: Duration, _span: &tracing::Span) {
     let data = res.extensions().get::<RequestData>().unwrap();
 
     tracing::info!(
         status = %res.status().as_u16(),
         method = %data.method,
-        uri = %data.uri,
+        uri = %loggable_uri(&data.uri),
         latency = ?latency,
         size = res.size_hint().exact(),
         "response"
@@ -872,6 +909,37 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn test_loggable_uri_leaves_out_strava_queries() {
+        let logged = |uri: &str| loggable_uri(&uri.parse().unwrap());
+
+        assert_eq!(
+            logged("/strava/webhook?hub.mode=subscribe&hub.verify_token=secret"),
+            "/strava/webhook?[redacted]"
+        );
+        // However the key is spelled.
+        assert_eq!(
+            logged("/strava/webhook?hub%2Everify_token=secret"),
+            "/strava/webhook?[redacted]"
+        );
+        assert_eq!(
+            logged("/strava/auth/exchange_token?state=&code=secret&scope=read"),
+            "/strava/auth/exchange_token?[redacted]"
+        );
+        assert_eq!(logged("/strava/auth"), "/strava/auth");
+
+        // Everything else is logged whole.
+        assert_eq!(
+            logged("/tile/1/2/3?filter=a%3Db&before=2026-01-01"),
+            "/tile/1/2/3?filter=a%3Db&before=2026-01-01"
+        );
+        assert_eq!(logged("/stravaganza?code=1"), "/stravaganza?code=1");
+        assert_eq!(
+            logged("/fetch/garmin?lookback=3"),
+            "/fetch/garmin?lookback=3"
+        );
+    }
 
     #[test]
     fn test_script_json_escapes_markup() {

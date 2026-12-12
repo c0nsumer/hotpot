@@ -11,9 +11,14 @@ use time::{Date, OffsetDateTime};
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{check_status, unwrap_response};
+use crate::external::{
+    FetchSummary, base_url, check_status, http_client, read_body, unwrap_response,
+};
 
 const BASE_URL: &str = "https://intervals.icu/api/v1";
+
+/// Overrides [`BASE_URL`], for tests.
+const BASE_URL_ENV: &str = "HOTPOT_INTERVALS_ICU_URL";
 
 /// HTTP Basic auth username
 const AUTH_USER_KEY: &str = "API_KEY";
@@ -21,6 +26,7 @@ const AUTH_USER_KEY: &str = "API_KEY";
 #[derive(Clone)]
 pub struct IntervalsIcuAuth {
     api_key: String,
+    base_url: String,
 }
 
 impl IntervalsIcuAuth {
@@ -29,7 +35,10 @@ impl IntervalsIcuAuth {
             .ok()
             .filter(|it| !it.is_empty())?;
 
-        Some(Self { api_key })
+        Some(Self {
+            api_key,
+            base_url: base_url(BASE_URL_ENV, BASE_URL),
+        })
     }
 }
 
@@ -126,13 +135,15 @@ impl IntervalsIcuActivity {
 pub struct IntervalsIcuClient {
     http: reqwest::Client,
     api_key: String,
+    base_url: String,
 }
 
 impl IntervalsIcuClient {
     pub fn new(auth: &IntervalsIcuAuth) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: http_client(),
             api_key: auth.api_key.clone(),
+            base_url: auth.base_url.clone(),
         }
     }
 
@@ -142,7 +153,7 @@ impl IntervalsIcuClient {
 
         let res = self
             .http
-            .get(format!("{BASE_URL}/athlete/0/activities"))
+            .get(format!("{}/athlete/0/activities", self.base_url))
             .basic_auth(AUTH_USER_KEY, Some(&self.api_key))
             .query(&[
                 ("oldest", oldest.as_str()),
@@ -158,7 +169,7 @@ impl IntervalsIcuClient {
     pub async fn get_activity_metadata(&self, id: &str) -> Result<IntervalsIcuActivity> {
         let res = self
             .http
-            .get(format!("{BASE_URL}/activity/{id}"))
+            .get(format!("{}/activity/{id}", self.base_url))
             .basic_auth(AUTH_USER_KEY, Some(&self.api_key))
             .send()
             .await?;
@@ -170,7 +181,7 @@ impl IntervalsIcuClient {
     pub async fn download_file(&self, id: &str) -> Result<(String, Vec<u8>)> {
         let res = self
             .http
-            .get(format!("{BASE_URL}/activity/{id}/file"))
+            .get(format!("{}/activity/{id}/file", self.base_url))
             .basic_auth(AUTH_USER_KEY, Some(&self.api_key))
             .send()
             .await?;
@@ -184,7 +195,7 @@ impl IntervalsIcuClient {
             .and_then(content_disposition_filename)
             .ok_or_else(|| anyhow!("no filename in Content-Disposition for activity {id}"))?;
 
-        let bytes = res.bytes().await?.to_vec();
+        let bytes = read_body(res, activity::MAX_ACTIVITY_BYTES as usize).await?;
         Ok((filename, bytes))
     }
 }
@@ -200,13 +211,16 @@ fn content_disposition_filename(value: &str) -> Option<String> {
 }
 
 impl IntervalsIcuClient {
-    /// Poll intervals.icu and ingest any new activities. Returns the number added.
+    /// Poll intervals.icu and ingest any new activities.
+    ///
+    /// An activity which can't be had doesn't stop the others. It's counted
+    /// in the summary instead.
     pub async fn fetch(
         &self,
         db: &Database,
         db_config: &db::Config,
         lookback_days: u32,
-    ) -> Result<usize> {
+    ) -> Result<FetchSummary> {
         let refs = self
             .list_activity_ids(db_config.fetch_window_start(lookback_days))
             .await?;
@@ -215,23 +229,24 @@ impl IntervalsIcuClient {
             activity::known_files(&conn)?
         };
 
-        let mut added = 0;
+        let mut summary = FetchSummary::default();
         for id in filter_new_activities(refs, &known) {
             match ingest_activity(db, db_config, self, &id).await {
                 Ok(true) => {
                     tracing::info!("imported intervals.icu activity {}", id);
-                    added += 1;
+                    summary.added += 1;
                 }
                 Ok(false) => {
                     // skipped (e.g. virtual, or a duplicate)
                 }
                 Err(e) => {
                     tracing::error!("failed to ingest intervals.icu activity {}: {}", id, e);
+                    summary.failed += 1;
                 }
             }
         }
 
-        Ok(added)
+        Ok(summary)
     }
 }
 
@@ -275,8 +290,13 @@ async fn ingest_activity(
     let (filename, bytes) = client.download_file(activity_id).await?;
     let (media_type, comp) = activity::get_file_type(&filename)
         .ok_or_else(|| anyhow!("unrecognized file type: {filename}"))?;
-    let parsed = activity::read(Cursor::new(bytes), media_type, comp)?
-        .ok_or_else(|| anyhow!("no activity data in file {filename}"))?;
+    let Some(parsed) = activity::read(Cursor::new(bytes), media_type, comp)? else {
+        // No track, or a virtual activity. That's not a failure.
+        tracing::info!(
+            "skipping intervals.icu activity {activity_id}, nothing to import in {filename}"
+        );
+        return Ok(false);
+    };
 
     let mut properties = parsed.properties;
     properties.extend(meta.properties());

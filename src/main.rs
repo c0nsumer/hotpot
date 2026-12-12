@@ -12,7 +12,7 @@ use time::Date;
 
 use hotpot::activity::{ImportOptions, PropertySource};
 
-use hotpot::db::{ActivityFilter, Database};
+use hotpot::db::{ActivityFilter, Database, MAX_FETCH_LOOKBACK_DAYS};
 use hotpot::export::ExportOptions;
 use hotpot::external::garmin::{GarminAuth, GarminClient};
 use hotpot::external::intervals_icu::{IntervalsIcuAuth, IntervalsIcuClient};
@@ -377,7 +377,7 @@ struct StravaAuthCmdArgs {
 #[derive(Args)]
 struct FetchCmdArgs {
     /// Number of days to look back for new activities.
-    #[arg(short, long, default_value = "30",  global = true, value_parser = clamped(1u32..=3650))]
+    #[arg(short, long, default_value = "30",  global = true, value_parser = clamped(1u32..=MAX_FETCH_LOOKBACK_DAYS))]
     lookback: u32,
 
     #[command(subcommand)]
@@ -805,23 +805,33 @@ fn command_fetch(global: GlobalOpts, args: FetchCmdArgs) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
 
     let lookback = args.lookback;
-    let (added, source) = match args.source {
+    let (summary, source) = match args.source {
         FetchSource::IntervalsIcu => {
             let auth = IntervalsIcuAuth::from_env()
                 .ok_or_else(|| anyhow!("INTERVALS_ICU_API_KEY environment variable is not set"))?;
             let client = IntervalsIcuClient::new(&auth);
-            let added = rt.block_on(client.fetch(&db, &db_config, lookback))?;
-            (added, "intervals.icu")
+            let summary = rt.block_on(client.fetch(&db, &db_config, lookback))?;
+            (summary, "intervals.icu")
         }
         FetchSource::Garmin => {
             let auth = GarminAuth::from_env()
                 .ok_or_else(|| anyhow!("GARMIN_API_KEY environment variable is not set"))?;
-            let added = rt.block_on(GarminClient::fetch_with(&auth, &db, &db_config, lookback))?;
-            (added, "Garmin")
+            let summary =
+                rt.block_on(GarminClient::fetch_with(&auth, &db, &db_config, lookback))?;
+            (summary, "Garmin")
         }
     };
 
-    println!("Fetched {added} new activities from {source}");
+    println!("Fetched {} new activities from {source}", summary.added);
+
+    // What was fetched is stored, and the rest is tried again next time. But
+    // whoever runs this from cron should hear that there is a rest.
+    if summary.failed > 0 {
+        return Err(anyhow!(
+            "{} activities from {source} could not be fetched",
+            summary.failed
+        ));
+    }
     Ok(())
 }
 
