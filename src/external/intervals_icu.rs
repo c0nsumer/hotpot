@@ -11,7 +11,7 @@ use time::{Date, OffsetDateTime};
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{base_url, check_status, unwrap_response};
+use crate::external::{base_url, check_status, http_client, unwrap_response};
 
 const BASE_URL: &str = "https://intervals.icu/api/v1";
 
@@ -139,7 +139,7 @@ pub struct IntervalsIcuClient {
 impl IntervalsIcuClient {
     pub fn new(auth: &IntervalsIcuAuth) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: http_client(),
             api_key: auth.api_key.clone(),
             base_url: auth.base_url.clone(),
         }

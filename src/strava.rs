@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use crate::activity;
 use crate::activity::{RawActivity, Upserted};
 use crate::db::{self, Database};
-use crate::external::{base_url, unwrap_response};
+use crate::external::{base_url, http_client, unwrap_response};
 use crate::track_stats::METERS_PER_SEC_TO_KMH;
 use crate::web::AppState;
 
@@ -202,7 +202,7 @@ struct StravaClient<'a> {
 
 impl<'a> StravaClient<'a> {
     async fn exchange_token(&self, code: &str) -> Result<AuthToken> {
-        let client = reqwest::Client::new();
+        let client = http_client();
 
         let res = client
             .post(format!("{}/oauth/token", self.auth.base_url))
@@ -222,7 +222,7 @@ impl<'a> StravaClient<'a> {
     }
     async fn get_activity(&self, athlete_id: u64, activity_id: u64) -> Result<SummaryActivity> {
         let token = self.get_token(athlete_id).await?;
-        let client = reqwest::Client::new();
+        let client = http_client();
 
         let res = client
             .get(format!(
@@ -285,7 +285,7 @@ impl<'a> StravaClient<'a> {
     }
 
     async fn refresh_token(&self, athlete_id: u64, prev: &AuthToken) -> Result<AuthToken> {
-        let client = reqwest::Client::new();
+        let client = http_client();
 
         let token = client
             .post(format!("{}/api/v3/oauth/token", self.auth.base_url))

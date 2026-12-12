@@ -5,6 +5,8 @@ mod support;
 
 use std::path::Path;
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use support::*;
 use tempfile::tempdir;
@@ -629,4 +631,59 @@ fn access_token_stays_with_the_host_it_is_for() {
     let redirected = other.requests();
     assert_eq!(redirected.len(), 1);
     assert_eq!(redirected[0].header("authorization"), None);
+}
+
+/// A Strava which accepts the request and then says nothing doesn't hold the
+/// webhook request forever.
+#[test]
+fn silent_strava_times_out() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    seed_token(&db, "fake-access-0", now() + 3600);
+
+    let mock = Mock::start(|_| Reply::Hang);
+    let mut env = strava_env(&mock);
+    env.push(("HOTPOT_HTTP_TIMEOUT", "1".to_string()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let server = Server::start(&db, &["serve", "--strava-webhook"], &env).unwrap();
+    let res = http(
+        server.addr,
+        "POST",
+        "/strava/webhook",
+        &[("Content-Type", "application/json")],
+        event(1).to_string().as_bytes(),
+        Duration::from_secs(20),
+    )
+    .expect("an answer");
+    assert_eq!(res.status, 500);
+    drop(server);
+
+    // The same for the token requests.
+    let server = Server::start(&db, &["strava-auth"], &env).unwrap();
+    let res = http(
+        server.addr,
+        "GET",
+        "/strava/auth/exchange_token?code=good-code",
+        &[],
+        b"",
+        Duration::from_secs(20),
+    )
+    .expect("an answer");
+    assert_eq!(res.status, 500);
+    drop(server);
+
+    seed_token(&db, "fake-access-0", now() - 10);
+    let server = Server::start(&db, &["serve", "--strava-webhook"], &env).unwrap();
+    let res = http(
+        server.addr,
+        "POST",
+        "/strava/webhook",
+        &[("Content-Type", "application/json")],
+        event(1).to_string().as_bytes(),
+        Duration::from_secs(20),
+    )
+    .expect("an answer");
+    assert_eq!(res.status, 500);
+    assert_eq!(mock.count("/api/v3/oauth/token"), 1);
 }

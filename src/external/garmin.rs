@@ -14,7 +14,7 @@ use zip::ZipArchive;
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{base_url, check_status, unwrap_response};
+use crate::external::{base_url, check_status, http_client, unwrap_response};
 
 const BASE_URL: &str = "https://personal.connectapi.garmin.com";
 
@@ -131,7 +131,7 @@ pub struct GarminClient {
 
 impl GarminClient {
     pub async fn connect(auth: &GarminAuth) -> Result<Self> {
-        let http = reqwest::Client::new();
+        let http = http_client();
         let res = http
             .post(format!(
                 "{}/personalapitoken-service/personal-api/personal-api-key/token",

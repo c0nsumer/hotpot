@@ -789,3 +789,82 @@ fn fetch_endpoint_reports_a_failed_fetch() {
     assert!(server.is_running());
     assert_no_secrets(&server.log(), "the log");
 }
+
+/// A service which accepts a request and then says nothing doesn't hold a
+/// fetch forever.
+#[test]
+fn silent_service_times_out() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    let timeout = ("HOTPOT_HTTP_TIMEOUT", "1");
+    let run_fetch = |env: &[(&str, &str)], source: &str| {
+        let mut cmd = hotpot(&db, env);
+        cmd.args(["fetch", source]);
+        run(cmd, Duration::from_secs(30))
+    };
+
+    // Garmin: the token, the list, and one of the downloads.
+    for silent in [TOKEN_PATH, LIST_PATH] {
+        let mock = Mock::start(move |req| {
+            if req.path() == silent {
+                Reply::Hang
+            } else {
+                Reply::status(200, GARMIN_JWT)
+            }
+        });
+        let url = mock.url();
+        let env = [
+            ("GARMIN_API_KEY", GARMIN_KEY),
+            ("HOTPOT_GARMIN_URL", url.as_str()),
+            timeout,
+        ];
+
+        let (out, finished) = run_fetch(&env, "garmin");
+        assert!(finished, "{silent}: {}", text(&out));
+        assert_eq!(out.status.code(), Some(1), "{silent}");
+        assert_eq!(mock.requests().last().unwrap().path(), silent);
+    }
+
+    let garmin = garmin_mock(Garmin {
+        activities: (1..=3).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(|id| (id == 2).then_some(Reply::Hang)),
+    });
+    let url = garmin.url();
+    let env = [
+        ("GARMIN_API_KEY", GARMIN_KEY),
+        ("HOTPOT_GARMIN_URL", url.as_str()),
+        timeout,
+    ];
+    let (out, finished) = run_fetch(&env, "garmin");
+    assert!(finished, "{}", text(&out));
+    assert_eq!(stored_files(&db), ["garmin:1", "garmin:3"]);
+
+    // intervals.icu: the list, and one of the files.
+    let silent = Mock::start(|_| Reply::Hang);
+    let url = silent.url();
+    let env = [
+        ("INTERVALS_ICU_API_KEY", ICU_KEY),
+        ("HOTPOT_INTERVALS_ICU_URL", url.as_str()),
+        timeout,
+    ];
+    let (out, finished) = run_fetch(&env, "intervals-icu");
+    assert!(finished, "{}", text(&out));
+    assert_eq!(out.status.code(), Some(1));
+
+    let icu = icu_mock(Icu {
+        activities: vec![icu_activity("i301", "Run"), icu_activity("i302", "Run")],
+        file: Box::new(|id| (id == "i301").then_some(Reply::Hang)),
+    });
+    let url = format!("{}/api/v1", icu.url());
+    let env = [
+        ("INTERVALS_ICU_API_KEY", ICU_KEY),
+        ("HOTPOT_INTERVALS_ICU_URL", url.as_str()),
+        timeout,
+    ];
+    let (out, finished) = run_fetch(&env, "intervals-icu");
+    assert!(finished, "{}", text(&out));
+    assert_eq!(
+        stored_files(&db),
+        ["garmin:1", "garmin:3", "intervals_icu:i302"]
+    );
+}
