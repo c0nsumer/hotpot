@@ -91,7 +91,7 @@
                             </div>
 
                             <div class="form-row">
-                                <label for="basemap">Base Map</label>
+                                <label for="basemap-select">Base Map</label>
                                 <select name="basemap" id="basemap-select">
                                     <optgroup label="Dark" data-theme="dark">
                                         <option value="dark" selected>Dark</option>
@@ -110,7 +110,7 @@
                             </div>
 
                             <div class="form-row" id="raster-url-input" style="display: none">
-                                <label for="rasterUrl">Raster URL</label>
+                                <label for="raster-url">Raster URL</label>
                                 <input key="rasterUrl" name="rasterUrl" id="raster-url" x-debounce
                                     placeholder="https://tile.example.com/{z}/{x}/{y}.png" />
                             </div>
@@ -133,8 +133,8 @@
                             </div>
 
                             <div class="form-row">
-                                <label for="size">Tile Size</label>
-                                <select key="size" name="size">
+                                <label for="tile-size">Tile Size</label>
+                                <select key="size" name="size" id="tile-size">
                                     <option value="256">256px</option>
                                     <option value="512" selected>512px</option>
                                 </select>

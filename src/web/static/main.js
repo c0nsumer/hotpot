@@ -1313,6 +1313,7 @@ class GradientEditor {
 
     this.colorInput = input({
       type: "color",
+      "aria-label": "Color",
       input: () =>
         this.updateSelected({
           color: [
