@@ -226,7 +226,19 @@
                     .map(([k, v]) => `${k}=${encodeURIComponent(v)}`),
             );
             window.history.replaceState(null, "", "#" + parts.join("&"));
+            hashWritten = JSON.stringify(getUrlHashParameters());
         }
+
+        // The page writes the hash without a "hashchange" event, so one
+        // means the address was edited or a bookmark was opened in this
+        // tab. Load what it asks for. MapLibre follows the map position by
+        // itself.
+        let hashWritten = null;
+        window.addEventListener("hashchange", () => {
+            if (JSON.stringify(getUrlHashParameters()) !== hashWritten) {
+                window.location.reload();
+            }
+        });
 
         // Used until a basemap or gradient is picked, so the map follows the theme
         const themeDefaults = {
