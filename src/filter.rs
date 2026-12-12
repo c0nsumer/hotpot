@@ -249,6 +249,10 @@ impl<'a> FilterParser<'a> {
             // SQLite has no path for a property with an empty name, so
             // `properties ->> ''` fails the whole query.
             Value::String(s) if s.is_empty() => anyhow::bail!("empty key"),
+            // SQLite reads the path up to the first NUL. A key which starts
+            // with one is the empty key again, and one with a NUL further in
+            // would quietly be looked up as only what comes before it.
+            Value::String(s) if s.contains('\0') => anyhow::bail!("NUL character in key"),
             Value::String(s) => Ok(s),
             x => anyhow::bail!("expected key, got {:?}", x),
         }
@@ -465,6 +469,11 @@ mod tests {
             "'' in [1]",
             "has? ''",
             "'' like 'a%'",
+            // Nor can one with a NUL in it: SQLite stops reading there
+            "'\0' = 1",
+            "'\0a' < b",
+            "'a\0b' = 1",
+            "has? 'a\0'",
             // Non-ASCII numerics are not numbers
             "x > ½",
             "x > 1½",
