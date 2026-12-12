@@ -348,6 +348,11 @@ body {
         &:focus-visible {
             border-color: var(--accent);
         }
+
+        &::placeholder {
+            color: var(--text-muted);
+            opacity: 0.75;
+        }
     }
 
     input[type="date"] {
@@ -386,11 +391,6 @@ body {
 
         @media (prefers-reduced-motion: reduce) {
             transition-property: border-color;
-        }
-
-        &::placeholder {
-            color: var(--text-muted);
-            opacity: 0.6;
         }
     }
 
