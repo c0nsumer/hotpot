@@ -1352,6 +1352,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_clip_drops_points_without_a_real_longitude() {
+        let config = db::Config {
+            zoom_levels: vec![8, 16],
+            trim_dist: 0.0,
+            ..db::Config::default()
+        };
+        let clean = vec![
+            (13.4001, 52.5201),
+            (13.4002, 52.5202),
+            (13.4003, 52.5203),
+            (13.4004, 52.5204),
+        ];
+        let expected: Vec<_> = test_activity(clean.clone())
+            .clip_to_tiles(&config)
+            .iter()
+            .map(|(tile, line)| (*tile, line.clone()))
+            .collect();
+
+        // A GPX file can say `lon="NaN"`. That used to draw a line to x = 0.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut coords = clean.clone();
+            coords.insert(2, (bad, 52.5202));
+
+            let clipped: Vec<_> = test_activity(coords)
+                .clip_to_tiles(&config)
+                .iter()
+                .map(|(tile, line)| (*tile, line.clone()))
+                .collect();
+            assert_eq!(clipped, expected, "longitude {bad}");
+        }
+    }
+
     /// A minimal FIT file: two `record` messages with a 64 bit timestamp.
     fn fit_with_timestamp(timestamp: i64) -> Vec<u8> {
         // Definition: local type 0, little endian, global message 20 (record),

@@ -339,7 +339,9 @@ impl LngLat {
     pub fn xy(&self) -> Option<WebMercator> {
         const QUARTER_PI: f64 = PI * 0.25;
 
-        if !Self::LAT_BOUNDS.contains(&self.0.y()) {
+        // A NaN longitude would otherwise pass every later range check and
+        // be clipped into tiles as if it were a real position.
+        if !self.0.x().is_finite() || !Self::LAT_BOUNDS.contains(&self.0.y()) {
             return None;
         }
 
@@ -466,6 +468,10 @@ mod tests {
     fn test_xy() {
         // Out of bounds.
         assert!(LngLat::new(0.0, -90.0).xy().is_none());
+        assert!(LngLat::new(0.0, f64::NAN).xy().is_none());
+        assert!(LngLat::new(f64::NAN, 10.0).xy().is_none());
+        assert!(LngLat::new(f64::INFINITY, 10.0).xy().is_none());
+        assert!(LngLat::new(f64::NEG_INFINITY, 10.0).xy().is_none());
 
         let max = ORIGIN_OFFSET;
         let min = -ORIGIN_OFFSET;
