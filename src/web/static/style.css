@@ -449,6 +449,8 @@ body {
 
     .layer-list {
         display: grid;
+        /* Without this a long layer name widens the row past the panel */
+        grid-template-columns: minmax(0, 1fr);
 
         &:empty {
             display: none;
