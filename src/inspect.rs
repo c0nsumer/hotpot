@@ -60,13 +60,41 @@ fn masked_coords<'a>(
     let mask = tile.build_mask(&config.activity_mask, extent as i32);
     let (x_offset, y_offset) = (tile.x * extent, tile.y * extent);
 
-    decode_line(bytes).map(move |c| {
-        let (x, y) = (c.x, extent - c.y);
-        if mask.is_hidden(x as i32, y as i32) {
-            None
-        } else {
-            Some(Point::new((x + x_offset) as f64, (y + y_offset) as f64))
+    let to_point = move |(x, y): (i32, i32)| {
+        Point::new(
+            f64::from(x) + f64::from(x_offset),
+            f64::from(y) + f64::from(y_offset),
+        )
+    };
+
+    // The last point, if it was visible.
+    let mut prev: Option<(i32, i32)> = None;
+
+    decode_line(bytes).flat_map(move |c| {
+        let px = (c.x as i32, (extent - c.y) as i32);
+        let visible = !mask.is_hidden(px.0, px.1);
+
+        let mut points = Vec::with_capacity(1);
+
+        // Two visible points can have a mask between them. The line that
+        // joins them would be drawn straight through it, so leave that part
+        // of the line out.
+        if visible
+            && let Some(prev) = prev
+            && let Some((before, after)) = mask.hidden_part(prev, px)
+        {
+            if before != prev {
+                points.push(Some(to_point(before)));
+            }
+            points.push(None);
+            if after != px {
+                points.push(Some(to_point(after)));
+            }
         }
+
+        prev = visible.then_some(px);
+        points.push(visible.then(|| to_point(px)));
+        points
     })
 }
 
@@ -445,6 +473,67 @@ mod tests {
                 (dx * dx + dy * dy).sqrt() > 300.0,
                 "masked point leaked: {lng},{lat}"
             );
+        }
+    }
+
+    #[test]
+    fn test_line_between_visible_points_does_not_cross_a_mask() {
+        let (db, mut config) = setup();
+
+        // Dead straight, so that it is stored as a few long lines whose ends
+        // are far from the mask in the middle.
+        let (start, end) = ((13.40, 52.52), (13.42, 52.54));
+        let coords: Vec<(f64, f64)> = (0..=1000)
+            .map(|i| {
+                let t = f64::from(i) / 1000.0;
+                (
+                    start.0 + (end.0 - start.0) * t,
+                    start.1 + (end.1 - start.1) * t,
+                )
+            })
+            .collect();
+        let activity = RawActivity {
+            title: None,
+            start_time: None,
+            properties: Default::default(),
+            tracks: geo_types::MultiLineString::from(geo_types::LineString::from(coords)),
+            point_times: None,
+        };
+        let mut conn = db.connection().unwrap();
+        activity::upsert(&mut conn, "straight", activity, &config).unwrap();
+
+        let radius = 100.0;
+        config.activity_mask.push(ActivityMask {
+            name: "home".to_string(),
+            lat: CENTER_POINT.1,
+            lng: CENTER_POINT.0,
+            radius,
+        });
+
+        let meters_from_mask = |lng: f64, lat: f64| {
+            let dx = (lng - CENTER_POINT.0) * 111_320.0 * CENTER_POINT.1.to_radians().cos();
+            let dy = (lat - CENTER_POINT.1) * 110_574.0;
+            (dx * dx + dy * dy).sqrt()
+        };
+
+        let filter = ActivityFilter::default();
+        for zoom in [10, 14, 16] {
+            let features = inspect(&db, &config, &filter, (13.4001, 52.5201), 50.0, zoom);
+            assert_eq!(features.len(), 1, "z{zoom}");
+
+            for line in &features[0].geometry.coordinates {
+                for pair in line.windows(2) {
+                    let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
+                    for i in 0..=200 {
+                        let t = f64::from(i) / 200.0;
+                        let dist = meters_from_mask(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+                        assert!(
+                            dist > radius * 0.9,
+                            "z{zoom}: a line passes {dist:.0} m from the mask's center"
+                        );
+                    }
+                }
+            }
         }
     }
 }
