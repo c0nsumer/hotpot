@@ -223,14 +223,21 @@ function createUploadModal() {
 class FileUploader {
   constructor(hooks) {
     this.queue = [];
-    this.token = window.localStorage.getItem("api-token");
+    this.token = null;
+    try {
+      this.token = window.localStorage.getItem("api-token");
+    } catch (_err) {
+      // Storage is unavailable, so the token has to be typed in each time
+    }
     this.onProgress = hooks.onProgress || (() => {});
     this.onComplete = hooks.onComplete || (() => {});
   }
 
   updateAPIToken() {
     this.token = window.prompt("Enter API token to continue uploading") || "";
-    window.localStorage.setItem("api-token", this.token);
+    try {
+      window.localStorage.setItem("api-token", this.token);
+    } catch (_err) {}
     return this.token !== "";
   }
 
