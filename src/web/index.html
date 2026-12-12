@@ -711,7 +711,9 @@
             const error = savedBasemaps.validate(basemap, savedName);
             if (error != null) return updateBasemapStatus(error);
 
-            savedBasemaps.save(basemap, savedName);
+            if (!savedBasemaps.save(basemap, savedName)) {
+                return updateBasemapStatus("Couldn't save. This browser's storage is full or turned off.");
+            }
             savedName = basemap.name;
             nodes.basemapName.value = basemap.name;
             nodes.rasterUrlInput.value = basemap.url;

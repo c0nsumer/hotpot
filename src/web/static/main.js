@@ -1130,10 +1130,14 @@ class SavedBasemaps {
     return null;
   }
 
+  // Returns false, and changes nothing, if the list can't be stored
   save(basemap, replacing = null) {
+    const before = [...this.items];
     const index = this.items.findIndex((it) => it.name === replacing);
     index === -1 ? this.items.push(basemap) : (this.items[index] = basemap);
-    this._store();
+    if (this._store()) return true;
+    this.items = before;
+    return false;
   }
 
   remove(name) {
@@ -1147,8 +1151,10 @@ class SavedBasemaps {
         SavedBasemaps.STORAGE_KEY,
         JSON.stringify(this.items),
       );
+      return true;
     } catch (err) {
       console.error("Failed to store saved basemaps", err);
+      return false;
     }
   }
 }
