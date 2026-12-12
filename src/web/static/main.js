@@ -99,6 +99,15 @@ const livewire = (props) => {
   });
 };
 
+// Text that acts as a button (`role="button"`) takes Enter and Space the
+// way a <button> does
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  if (ev.target.getAttribute?.("role") !== "button") return;
+  ev.preventDefault();
+  ev.target.click();
+});
+
 function _createElement(tag, attrs, children) {
   attrs = attrs || {};
   let el = document.createElement(tag);
@@ -186,7 +195,7 @@ function createUploadModal() {
       style: { display: "none" },
       change: (ev) => uploader.enqueueAll(ev.target.files),
     }),
-    label({ for: "__file-input" }, [
+    label({ for: "__file-input", role: "button", tabindex: 0 }, [
       progressBar,
       p({}, [
         "Drop ",
@@ -798,7 +807,10 @@ function createPropertyModal(props) {
 
   const body = div({ class: "__body" });
   const arrow = span({ class: "__sort-arrow" });
-  const countHeader = div({ class: "__sort" }, ["Activities", arrow]);
+  const countHeader = div({ class: "__sort", role: "button", tabindex: 0 }, [
+    "Activities",
+    arrow,
+  ]);
 
   countHeader.addEventListener("click", () => {
     order = order === null ? "desc" : order === "desc" ? "asc" : null;
@@ -1998,6 +2010,8 @@ function createFilterModal(text, properties, onChange) {
         span(
           {
             class: "modal-link",
+            role: "button",
+            tabindex: 0,
             click: () => {
               // Leave room for the new row to become `!(has? key)`.
               if (filterTerms(model.rows) + 2 > MAX_FILTER_TERMS) return;
