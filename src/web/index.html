@@ -427,13 +427,15 @@
         const layerInput = (key) => document.getElementById(key);
 
         function updateLayer(props) {
+            commitLayerInputs();
             options.layers = options.layers.map((layer, i) =>
                 i === options.selected ? { ...layer, ...props } : layer,
             );
         }
 
         // Typing in the filter box is applied after a delay. Apply it now,
-        // before the form moves on to another layer.
+        // before the form moves on to another layer, or another change to
+        // the layers puts the old text back in the box.
         let layerInputPending = false;
         function commitLayerInputs() {
             if (!layerInputPending) return;
@@ -466,6 +468,8 @@
             const index = options.selected;
             const layers = options.layers.filter((_layer, i) => i !== index);
             if (layers.length === 0) return;
+            // Text still being typed belongs to the layer that's going away
+            layerInputPending = false;
             // One layer has no control to show it again
             if (layers.length === 1) layers[0] = { ...layers[0], hidden: false };
 
@@ -474,6 +478,7 @@
         }
 
         function toggleLayer(index) {
+            commitLayerInputs();
             options.layers = options.layers.map((layer, i) =>
                 i === index ? { ...layer, hidden: !layer.hidden } : layer,
             );
