@@ -500,6 +500,29 @@ fn test_export_pmtiles_invalid_options() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_export_pmtiles_writes_through_a_symlink() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let real = temp_dir.path().join("real.pmtiles");
+    let link = temp_dir.path().join("link.pmtiles");
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+    fs::write(&real, b"an earlier export").unwrap();
+    std::os::unix::fs::symlink("real.pmtiles", &link).unwrap();
+
+    // The archive goes to the file the link names, and the link stays one.
+    build_subcommand(&db_path, "export", &[link.to_str().unwrap()]).success();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(&fs::read(&real).unwrap()[..7], b"PMTiles");
+}
+
 #[test]
 fn test_export_pmtiles_with_empty_db() {
     let temp_dir = tempdir().unwrap();
