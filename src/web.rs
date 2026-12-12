@@ -26,6 +26,7 @@ use tower_http::trace::{DefaultOnFailure, TraceLayer};
 use tracing::Level;
 
 use crate::db::{ActivityFilter, Config as DbConfig, Database, MAX_FETCH_LOOKBACK_DAYS};
+use crate::external::FetchSummary;
 use crate::external::garmin::{GarminAuth, GarminClient};
 use crate::external::intervals_icu::{IntervalsIcuAuth, IntervalsIcuClient};
 use crate::filter::PropertyFilter;
@@ -785,7 +786,7 @@ struct FetchQueryParams {
 
 /// Fetch a single named source, ingesting any new activities. Returns `None` if
 /// the source is unknown or has no credentials configured.
-async fn run_fetch(state: &AppState, source: &str, lookback: u32) -> Option<Result<usize>> {
+async fn run_fetch(state: &AppState, source: &str, lookback: u32) -> Option<Result<FetchSummary>> {
     match source {
         "intervals.icu" => {
             let auth = state.intervals_icu.as_ref()?;
@@ -819,7 +820,16 @@ async fn fetch_source(
     }
 
     match run_fetch(&state, &source, lookback_days).await {
-        Some(Ok(n)) => (StatusCode::OK, format!("ingested {n} activities")),
+        Some(Ok(FetchSummary { added, failed: 0 })) => {
+            (StatusCode::OK, format!("ingested {added} activities"))
+        }
+        Some(Ok(FetchSummary { added, failed })) => {
+            tracing::error!("{source} fetch failed for {failed} activities");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ingested {added} activities, {failed} failed"),
+            )
+        }
         Some(Err(e)) => {
             tracing::error!("{source} fetch failed: {e}");
             (

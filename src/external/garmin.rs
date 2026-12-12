@@ -14,7 +14,9 @@ use zip::ZipArchive;
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{base_url, check_status, http_client, read_body, unwrap_response};
+use crate::external::{
+    FetchSummary, base_url, check_status, http_client, read_body, unwrap_response,
+};
 
 const BASE_URL: &str = "https://personal.connectapi.garmin.com";
 
@@ -167,13 +169,13 @@ impl GarminClient {
         })
     }
 
-    /// Exchange the API key for a token, then fetch. Returns the number added.
+    /// Exchange the API key for a token, then fetch.
     pub async fn fetch_with(
         auth: &GarminAuth,
         db: &Database,
         db_config: &db::Config,
         lookback_days: u32,
-    ) -> Result<usize> {
+    ) -> Result<FetchSummary> {
         Self::connect(auth)
             .await?
             .fetch(db, db_config, lookback_days)
@@ -181,8 +183,15 @@ impl GarminClient {
     }
 
     pub async fn list_activities(&self, oldest: Date) -> Result<Vec<GarminActivity>> {
+        Ok(self.list(oldest).await?.0)
+    }
+
+    /// The activities since `oldest`, and how many more entries of the list
+    /// couldn't be read.
+    async fn list(&self, oldest: Date) -> Result<(Vec<GarminActivity>, usize)> {
         let oldest = oldest.format(YYYY_MM_DD)?;
         let mut all = Vec::new();
+        let mut unreadable = 0;
         // An activity can turn up on two pages, if the list changes while
         // it's being read.
         let mut seen = HashSet::new();
@@ -204,16 +213,26 @@ impl GarminClient {
                 .send()
                 .await?;
 
-            let page: Vec<GarminActivity> = unwrap_response(res).await?;
+            // One entry which can't be read shouldn't cost all the others.
+            let page: Vec<Value> = unwrap_response(res).await?;
             let page_len = page.len();
             let known = all.len();
-            all.extend(page.into_iter().filter(|a| seen.insert(a.activity_id)));
+            for entry in page {
+                match serde_json::from_value::<GarminActivity>(entry) {
+                    Ok(activity) if seen.insert(activity.activity_id) => all.push(activity),
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!("unreadable entry in Garmin's activity list: {e}");
+                        unreadable += 1;
+                    }
+                }
+            }
             start += page_len;
 
             // A full page of nothing new is a list which repeats itself, and
             // would never end.
             if page_len < PAGE_SIZE || all.len() == known {
-                return Ok(all);
+                return Ok((all, unreadable));
             }
         }
 
@@ -239,39 +258,46 @@ impl GarminClient {
         extract_activity_file(&bytes)
     }
 
-    /// Poll Garmin and ingest any new activities. Returns the number added.
+    /// Poll Garmin and ingest any new activities.
+    ///
+    /// An activity which can't be had doesn't stop the others. It's counted
+    /// in the summary instead.
     pub async fn fetch(
         &self,
         db: &Database,
         db_config: &db::Config,
         lookback_days: u32,
-    ) -> Result<usize> {
-        let activities = self
-            .list_activities(db_config.fetch_window_start(lookback_days))
+    ) -> Result<FetchSummary> {
+        let (activities, unreadable) = self
+            .list(db_config.fetch_window_start(lookback_days))
             .await?;
         let known = {
             let conn = db.connection()?;
             activity::known_files(&conn)?
         };
 
-        let mut added = 0;
+        let mut summary = FetchSummary {
+            added: 0,
+            failed: unreadable,
+        };
         for meta in filter_new_activities(activities, &known) {
             let id = meta.activity_id;
             match self.ingest(db, db_config, meta).await {
                 Ok(true) => {
                     tracing::info!("imported Garmin activity {}", id);
-                    added += 1;
+                    summary.added += 1;
                 }
                 Ok(false) => {
-                    // skipped (a duplicate)
+                    // skipped (a duplicate, or nothing to import)
                 }
                 Err(e) => {
                     tracing::error!("failed to ingest Garmin activity {}: {}", id, e);
+                    summary.failed += 1;
                 }
             }
         }
 
-        Ok(added)
+        Ok(summary)
     }
 
     async fn ingest(
@@ -283,8 +309,14 @@ impl GarminClient {
         let (filename, bytes) = self.download_file(meta.activity_id).await?;
         let (media_type, comp) = activity::get_file_type(&filename)
             .ok_or_else(|| anyhow!("unrecognized file type: {filename}"))?;
-        let parsed = activity::read(Cursor::new(bytes), media_type, comp)?
-            .ok_or_else(|| anyhow!("no activity data in file {filename}"))?;
+        let Some(parsed) = activity::read(Cursor::new(bytes), media_type, comp)? else {
+            // No track, or a virtual activity. That's not a failure.
+            tracing::info!(
+                "skipping Garmin activity {}, nothing to import in {filename}",
+                meta.activity_id
+            );
+            return Ok(false);
+        };
 
         let mut properties = parsed.properties;
         properties.extend(meta.properties());

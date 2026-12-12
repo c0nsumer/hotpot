@@ -11,7 +11,9 @@ use time::{Date, OffsetDateTime};
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{base_url, check_status, http_client, read_body, unwrap_response};
+use crate::external::{
+    FetchSummary, base_url, check_status, http_client, read_body, unwrap_response,
+};
 
 const BASE_URL: &str = "https://intervals.icu/api/v1";
 
@@ -209,13 +211,16 @@ fn content_disposition_filename(value: &str) -> Option<String> {
 }
 
 impl IntervalsIcuClient {
-    /// Poll intervals.icu and ingest any new activities. Returns the number added.
+    /// Poll intervals.icu and ingest any new activities.
+    ///
+    /// An activity which can't be had doesn't stop the others. It's counted
+    /// in the summary instead.
     pub async fn fetch(
         &self,
         db: &Database,
         db_config: &db::Config,
         lookback_days: u32,
-    ) -> Result<usize> {
+    ) -> Result<FetchSummary> {
         let refs = self
             .list_activity_ids(db_config.fetch_window_start(lookback_days))
             .await?;
@@ -224,23 +229,24 @@ impl IntervalsIcuClient {
             activity::known_files(&conn)?
         };
 
-        let mut added = 0;
+        let mut summary = FetchSummary::default();
         for id in filter_new_activities(refs, &known) {
             match ingest_activity(db, db_config, self, &id).await {
                 Ok(true) => {
                     tracing::info!("imported intervals.icu activity {}", id);
-                    added += 1;
+                    summary.added += 1;
                 }
                 Ok(false) => {
                     // skipped (e.g. virtual, or a duplicate)
                 }
                 Err(e) => {
                     tracing::error!("failed to ingest intervals.icu activity {}: {}", id, e);
+                    summary.failed += 1;
                 }
             }
         }
 
-        Ok(added)
+        Ok(summary)
     }
 }
 
@@ -284,8 +290,13 @@ async fn ingest_activity(
     let (filename, bytes) = client.download_file(activity_id).await?;
     let (media_type, comp) = activity::get_file_type(&filename)
         .ok_or_else(|| anyhow!("unrecognized file type: {filename}"))?;
-    let parsed = activity::read(Cursor::new(bytes), media_type, comp)?
-        .ok_or_else(|| anyhow!("no activity data in file {filename}"))?;
+    let Some(parsed) = activity::read(Cursor::new(bytes), media_type, comp)? else {
+        // No track, or a virtual activity. That's not a failure.
+        tracing::info!(
+            "skipping intervals.icu activity {activity_id}, nothing to import in {filename}"
+        );
+        return Ok(false);
+    };
 
     let mut properties = parsed.properties;
     properties.extend(meta.properties());

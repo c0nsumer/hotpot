@@ -7,6 +7,17 @@ use anyhow::{Result, anyhow};
 use reqwest::Response;
 use serde::de::DeserializeOwned;
 
+/// What one fetch from a service did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FetchSummary {
+    /// Activities stored.
+    pub added: usize,
+    /// Activities which are new, and which couldn't be had: a request failed,
+    /// or what came back couldn't be read. They're tried again by the next
+    /// fetch.
+    pub failed: usize,
+}
+
 /// How long to wait for a connection to a service.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

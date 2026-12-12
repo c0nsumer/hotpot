@@ -1071,3 +1071,257 @@ fn fetch_endpoint_limits_the_lookback() {
     assert!(server.is_running());
     assert!(!server.log().contains("panicked"), "{}", server.log());
 }
+
+/// An activity which can't be had doesn't stop the others, and isn't passed
+/// over in silence either: the fetch fails, and the next one tries again.
+#[test]
+fn garmin_failed_download_fails_the_fetch() {
+    let dir = tempdir().unwrap();
+    type Download = Box<dyn Fn(u64) -> Option<Reply> + Send + Sync>;
+    let third = |reply: fn() -> Reply| -> Download { Box::new(move |id| (id == 3).then(reply)) };
+
+    let cases: Vec<(&str, Download)> = vec![
+        ("500", third(|| Reply::status(500, "oops"))),
+        ("404", third(|| Reply::status(404, "gone"))),
+        (
+            "429",
+            third(|| Reply::status(429, "slow down").with_header("Retry-After", "60")),
+        ),
+        (
+            "HTML",
+            third(|| Reply::bytes(b"<html>hello</html>".to_vec())),
+        ),
+        ("empty", third(|| Reply::bytes(Vec::new()))),
+        (
+            "archive without an activity",
+            third(|| Reply::bytes(zip_of("readme.txt", b"hi"))),
+        ),
+        (
+            "unreadable FIT",
+            third(|| Reply::bytes(zip_of("3_ACTIVITY.fit", b"not a fit file at all"))),
+        ),
+        (
+            "unreadable GPX",
+            third(|| Reply::bytes(zip_of("3.gpx", b"<gpx><trk><trkseg><trkpt lat="))),
+        ),
+        (
+            "truncated",
+            third(|| {
+                Reply::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 90000\r\n\r\nPK\x03\x04".to_vec())
+            }),
+        ),
+        ("closed", third(|| Reply::Raw(Vec::new()))),
+    ];
+
+    for (name, download) in cases {
+        let db = dir
+            .path()
+            .join(format!("{}.sqlite3", name.replace(' ', "_")));
+        let activities = || (1..=5).map(|id| garmin_activity(id, "cycling")).collect();
+        let mock = garmin_mock(Garmin {
+            activities: activities(),
+            download,
+        });
+
+        let (out, _) = fetch_garmin(&db, &mock, &[]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", text(&out));
+        assert_eq!(
+            stdout(&out),
+            "Fetched 4 new activities from Garmin",
+            "{name}"
+        );
+        assert!(
+            text(&out).contains("1 activities from Garmin could not be fetched"),
+            "{name}: {}",
+            text(&out)
+        );
+        assert!(!text(&out).contains("panicked"), "{name}: {}", text(&out));
+        assert_no_secrets(&text(&out), name);
+        assert_eq!(
+            stored_files(&db),
+            ["garmin:1", "garmin:2", "garmin:4", "garmin:5"],
+            "{name}"
+        );
+        integrity_check(&db);
+
+        // Once Garmin has recovered, the next fetch gets what's missing.
+        let mock = garmin_mock(Garmin {
+            activities: activities(),
+            download: Box::new(|_| None),
+        });
+        let (out, _) = fetch_garmin(&db, &mock, &[]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {}", text(&out));
+        assert_eq!(
+            stdout(&out),
+            "Fetched 1 new activities from Garmin",
+            "{name}"
+        );
+        assert_eq!(downloads(&mock), ["3"], "{name}");
+        assert_eq!(stored_files(&db).len(), 5, "{name}");
+    }
+
+    // A file with no track in it has nothing to import. That's no failure.
+    let db = dir.path().join("no_track.sqlite3");
+    let mock = garmin_mock(Garmin {
+        activities: (1..=5).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(|id| match id {
+            3 => Some(Reply::bytes(zip_of(
+                "3.tcx",
+                include_bytes!("fixtures/activities/no_track_data.tcx"),
+            ))),
+            4 => Some(Reply::bytes(zip_of(
+                "4.fit",
+                include_bytes!("fixtures/activities/virtual/virtual-ride.fit"),
+            ))),
+            // Only the extension of the name in the archive is used.
+            5 => Some(Reply::bytes(zip_of(
+                "../../../../tmp/evil.gpx",
+                track_for(5).as_bytes(),
+            ))),
+            _ => None,
+        }),
+    });
+    let (out, _) = fetch_garmin(&db, &mock, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(stdout(&out), "Fetched 3 new activities from Garmin");
+    assert_eq!(stored_files(&db), ["garmin:1", "garmin:2", "garmin:5"]);
+}
+
+/// One entry of Garmin's list which can't be read costs that activity, and
+/// not all the others.
+#[test]
+fn garmin_unreadable_list_entry_fails_the_fetch() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let mut activities: Vec<Value> = (1..=6).map(|id| garmin_activity(id, "cycling")).collect();
+    activities[1]["activityType"] = json!({ "typeKey": null });
+    activities[2]["activityId"] = json!("three");
+    activities[3] = json!("four");
+    activities[4]["beginTimestamp"] = json!("yesterday");
+    let mock = garmin_mock(Garmin {
+        activities,
+        download: Box::new(|_| None),
+    });
+
+    let (out, _) = fetch_garmin(&db, &mock, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(stdout(&out), "Fetched 2 new activities from Garmin");
+    assert!(
+        text(&out).contains("4 activities from Garmin could not be fetched"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(stored_files(&db), ["garmin:1", "garmin:6"]);
+}
+
+#[test]
+fn intervals_icu_failed_activity_fails_the_fetch() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+    let named = |name: &str, body: &[u8]| {
+        Reply::bytes(body.to_vec()).with_header(
+            "Content-Disposition",
+            &format!("attachment; filename=\"{name}\""),
+        )
+    };
+
+    let mut activities: Vec<(Value, Value)> = (301..=316)
+        .map(|n| icu_activity(&format!("i{n}"), "Ride"))
+        .collect();
+    for (_, meta) in activities.iter_mut() {
+        let n = icu_track_number(meta["id"].as_str().unwrap());
+        meta["start_date"] = json!(format!("2026-03-{:02}T00:00:00Z", 1 + n % 28));
+    }
+    // Metadata which can't be read.
+    activities[8].1["start_date"] = Value::Null;
+    activities[9].1["start_date"] = json!("yesterday");
+    activities[10].1["name"] = json!(12345);
+    activities[11].1 = json!([]);
+
+    let file = move |id: &str| -> Option<Reply> {
+        Some(match id {
+            "i301" => Reply::status(500, "oops"),
+            "i302" => Reply::status(429, "slow down"),
+            // No name to tell the file's type by, and names which tell
+            // nothing.
+            "i303" => Reply::bytes(track_for(303).into_bytes()),
+            "i304" => named("../../etc/passwd", track_for(304).as_bytes()),
+            "i305" => named("i305.gpx", b"<gpx><trk><trkseg><trkpt lat="),
+            "i306" => named("i306.fit", b"not a fit file at all"),
+            // Nothing to import: no failure.
+            "i307" => named(
+                "i307.tcx",
+                include_bytes!("fixtures/activities/no_track_data.tcx"),
+            ),
+            "i308" => named(
+                "i308.fit",
+                include_bytes!("fixtures/activities/virtual/virtual-ride.fit"),
+            ),
+            _ => return None,
+        })
+    };
+    let mock = icu_mock(Icu {
+        activities: activities.clone(),
+        file: Box::new(file),
+    });
+
+    let (out, _) = fetch_icu(&db, &mock, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(stdout(&out), "Fetched 4 new activities from intervals.icu");
+    assert!(
+        text(&out).contains("10 activities from intervals.icu could not be fetched"),
+        "{}",
+        text(&out)
+    );
+    assert!(!text(&out).contains("panicked"), "{}", text(&out));
+    assert_no_secrets(&text(&out), "the output");
+    let stored = ["i313", "i314", "i315", "i316"].map(|id| format!("intervals_icu:{id}"));
+    assert_eq!(stored_files(&db), stored);
+    integrity_check(&db);
+
+    // Once intervals.icu has recovered, the next fetch gets the rest.
+    for n in 8..12 {
+        activities[n].1 = icu_activity(&format!("i{}", 301 + n), "Ride").1;
+        activities[n].1["start_date"] = json!(format!("2026-03-{:02}T00:00:00Z", 2 + n));
+    }
+    let mock = icu_mock(Icu {
+        activities,
+        file: Box::new(|_| None),
+    });
+    let (out, _) = fetch_icu(&db, &mock, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(stdout(&out), "Fetched 12 new activities from intervals.icu");
+    assert_eq!(stored_files(&db).len(), 16);
+}
+
+#[test]
+fn fetch_endpoint_reports_failed_activities() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.sqlite3");
+
+    let garmin = garmin_mock(Garmin {
+        activities: (1..=5).map(|id| garmin_activity(id, "cycling")).collect(),
+        download: Box::new(|id| (id == 3).then(|| Reply::status(500, "oops"))),
+    });
+    let url = garmin.url();
+    let mut server = Server::start(
+        &db,
+        &["serve", "--fetch"],
+        &[("GARMIN_API_KEY", GARMIN_KEY), ("HOTPOT_GARMIN_URL", &url)],
+    )
+    .unwrap();
+
+    let res = server.post("/fetch/garmin", &[], "");
+    assert_eq!(
+        (res.status, res.text().as_str()),
+        (500, "ingested 4 activities, 1 failed")
+    );
+    let res = server.post("/fetch/garmin", &[], "");
+    assert_eq!(
+        (res.status, res.text().as_str()),
+        (500, "ingested 0 activities, 1 failed")
+    );
+    assert_eq!(server.get("/api/activity-count").text(), "4");
+    assert!(server.is_running());
+}
