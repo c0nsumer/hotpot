@@ -242,9 +242,22 @@ impl TileRaster {
                 (end.0.x() as i32, end.0.y() as i32),
             );
 
-            for (ix, iy) in line_iter {
-                let idx = (iy as u32 * self.width + ix as u32) as usize;
-                self.pixels[idx] = self.pixels[idx].saturating_add(1);
+            if mask.is_empty() {
+                for (ix, iy) in line_iter {
+                    let idx = (iy as u32 * self.width + ix as u32) as usize;
+                    self.pixels[idx] = self.pixels[idx].saturating_add(1);
+                }
+            } else {
+                // Two visible points can have a mask between them (any
+                // straight stretch, once the line is simplified). Leave out
+                // the part of the line that crosses it.
+                for (ix, iy) in line_iter {
+                    if mask.is_hidden(ix, iy) {
+                        continue;
+                    }
+                    let idx = (iy as u32 * self.width + ix as u32) as usize;
+                    self.pixels[idx] = self.pixels[idx].saturating_add(1);
+                }
             }
             prev = Some(Coord { x, y });
         }
@@ -784,6 +797,49 @@ mod tests {
         let mut raster = TileRaster::new(Tile::new(0, 0, 0), bounds, 4, 4);
         raster.pixels = (1..=16).collect();
         raster
+    }
+
+    #[test]
+    fn test_line_between_visible_points_is_not_drawn_through_a_mask() {
+        let tile = Tile::new(0, 0, 0);
+        let bounds = TileBounds {
+            z: 0,
+            xmin: 0,
+            ymin: 0,
+            xmax: 0,
+            ymax: 0,
+        };
+        let mask = tile.build_mask(
+            &[crate::db::ActivityMask {
+                name: "middle".into(),
+                lat: 0.0,
+                lng: 0.0,
+                radius: 1_000_000.0,
+            }],
+            256,
+        );
+
+        // Both ends are well outside the mask, which lies between them.
+        for line in [[(10, 128), (246, 128)], [(20, 30), (236, 226)]] {
+            let mut raster = TileRaster::new(tile, bounds, 256, 256);
+            let coords = line.map(|(x, y)| Coord { x, y });
+            assert!(
+                coords
+                    .iter()
+                    .all(|c| !mask.is_hidden(c.x as i32, 256 - c.y as i32))
+            );
+            raster.add_activity(&tile, coords, &mask);
+
+            let drawn: Vec<(i32, i32)> = (0..256 * 256)
+                .filter(|i| raster.pixels[*i as usize] > 0)
+                .map(|i| (i % 256, i / 256))
+                .collect();
+            assert!(drawn.len() > 100, "the visible parts are drawn");
+            assert!(drawn.len() < 230, "the masked part is left out");
+            for (x, y) in drawn {
+                assert!(!mask.is_hidden(x, y), "({x}, {y}) is inside the mask");
+            }
+        }
     }
 
     #[test]

@@ -488,6 +488,39 @@ fn test_export_pmtiles_invalid_options() {
     // And a good export replaces it.
     build_subcommand(&db_path, "export", &[output]).success();
     assert_ne!(fs::read(&output_file).unwrap(), b"an earlier export");
+
+    // A directory can't be replaced by the archive. That is refused before
+    // anything is rendered, not when the finished archive is moved there.
+    let dir = temp_dir.path().join("a-directory");
+    fs::create_dir(&dir).unwrap();
+    let result = build_subcommand(&db_path, "export", &[dir.to_str().unwrap()]).failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("output path is a directory"), "{stderr}");
+    assert!(!stderr.contains("starting PMTiles export"), "{stderr}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_export_pmtiles_writes_through_a_symlink() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test.sqlite3");
+    let real = temp_dir.path().join("real.pmtiles");
+    let link = temp_dir.path().join("link.pmtiles");
+
+    build_subcommand(&db_path, "import", &[TEST_DATA_DIR]).success();
+    fs::write(&real, b"an earlier export").unwrap();
+    std::os::unix::fs::symlink("real.pmtiles", &link).unwrap();
+
+    // The archive goes to the file the link names, and the link stays one.
+    build_subcommand(&db_path, "export", &[link.to_str().unwrap()]).success();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(&fs::read(&real).unwrap()[..7], b"PMTiles");
 }
 
 #[test]

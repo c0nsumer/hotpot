@@ -16,9 +16,14 @@ use time::OffsetDateTime;
 use crate::activity;
 use crate::activity::{RawActivity, Upserted};
 use crate::db::{self, Database};
-use crate::external::unwrap_response;
+use crate::external::{base_url, http_client, unwrap_response};
 use crate::track_stats::METERS_PER_SEC_TO_KMH;
 use crate::web::AppState;
+
+const BASE_URL: &str = "https://www.strava.com";
+
+/// Overrides [`BASE_URL`], for tests.
+const BASE_URL_ENV: &str = "HOTPOT_STRAVA_URL";
 
 #[derive(Deserialize)]
 struct AuthToken {
@@ -161,6 +166,7 @@ pub struct StravaAuth {
     client_id: u64,
     client_secret: String,
     webhook_secret: String,
+    base_url: String,
 }
 
 impl StravaAuth {
@@ -184,6 +190,7 @@ impl StravaAuth {
             client_id,
             client_secret,
             webhook_secret,
+            base_url: base_url(BASE_URL_ENV, BASE_URL),
         })
     }
 }
@@ -195,10 +202,10 @@ struct StravaClient<'a> {
 
 impl<'a> StravaClient<'a> {
     async fn exchange_token(&self, code: &str) -> Result<AuthToken> {
-        let client = reqwest::Client::new();
+        let client = http_client();
 
         let res = client
-            .post("https://www.strava.com/oauth/token")
+            .post(format!("{}/oauth/token", self.auth.base_url))
             .json(&AuthTokenExchangeRequestBody {
                 client_id: self.auth.client_id,
                 client_secret: &self.auth.client_secret,
@@ -215,12 +222,12 @@ impl<'a> StravaClient<'a> {
     }
     async fn get_activity(&self, athlete_id: u64, activity_id: u64) -> Result<SummaryActivity> {
         let token = self.get_token(athlete_id).await?;
-        let client = reqwest::Client::new();
+        let client = http_client();
 
         let res = client
             .get(format!(
-                "https://www.strava.com/api/v3/activities/{}",
-                activity_id
+                "{}/api/v3/activities/{}",
+                self.auth.base_url, activity_id
             ))
             .bearer_auth(&token.access_token)
             .send()
@@ -252,7 +259,7 @@ impl<'a> StravaClient<'a> {
 
         // Make sure we have at least a minute left on the token
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if token.expires_at - 60 >= now {
+        if token.expires_at.saturating_sub(60) >= now {
             return Ok(token);
         }
 
@@ -278,10 +285,10 @@ impl<'a> StravaClient<'a> {
     }
 
     async fn refresh_token(&self, athlete_id: u64, prev: &AuthToken) -> Result<AuthToken> {
-        let client = reqwest::Client::new();
+        let client = http_client();
 
-        let token = client
-            .post("https://www.strava.com/api/v3/oauth/token")
+        let res = client
+            .post(format!("{}/api/v3/oauth/token", self.auth.base_url))
             .json(&AuthTokenRefreshRequestBody {
                 client_id: self.auth.client_id,
                 client_secret: &self.auth.client_secret,
@@ -289,9 +296,8 @@ impl<'a> StravaClient<'a> {
                 grant_type: "refresh_token",
             })
             .send()
-            .await?
-            .json::<AuthToken>()
             .await?;
+        let token: AuthToken = unwrap_response(res).await?;
 
         self.store_token(athlete_id, &token)?;
 
@@ -317,13 +323,13 @@ async fn auth_redirect(
 ) -> impl IntoResponse {
     let strava = strava.expect("strava auth creds missing");
     let url = format!(
-        "https://www.strava.com/oauth/authorize\
+        "{}/oauth/authorize\
 ?client_id={}\
 &approval_prompt=force\
 &scope=activity:read_all\
 &response_type=code\
 &redirect_uri=http://{}/strava/auth/exchange_token",
-        strava.client_id, host,
+        strava.base_url, strava.client_id, host,
     );
 
     Redirect::to(&url)

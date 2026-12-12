@@ -333,10 +333,16 @@ pub struct Config {
     pub near_duplicates: bool,
 }
 
+/// The longest a fetch can look back, in days.
+pub const MAX_FETCH_LOOKBACK_DAYS: u32 = 3650;
+
 impl Config {
     /// Earliest date a fetch should look at: `lookback_days` ago, but never
     /// before `fetch_cutoff`.
     pub fn fetch_window_start(&self, lookback_days: u32) -> Date {
+        // More days than this, and the subtraction can leave the range of
+        // dates there are, which is a panic.
+        let lookback_days = lookback_days.min(MAX_FETCH_LOOKBACK_DAYS);
         let start = OffsetDateTime::now_utc().date() - Duration::days(lookback_days.into());
         self.fetch_cutoff.map_or(start, |cutoff| cutoff.max(start))
     }
@@ -718,6 +724,27 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn test_fetch_window_start_is_limited() {
+        let today = OffsetDateTime::now_utc().date();
+        let mut config = Config::default();
+
+        assert_eq!(config.fetch_window_start(0), today);
+        assert_eq!(config.fetch_window_start(30), today - Duration::days(30));
+
+        // Far enough back to leave the range of dates, without the limit.
+        let earliest = today - Duration::days(MAX_FETCH_LOOKBACK_DAYS.into());
+        assert_eq!(config.fetch_window_start(u32::MAX), earliest);
+        assert_eq!(config.fetch_window_start(3_000_000), earliest);
+
+        config.fetch_cutoff = Some(today - Duration::days(3));
+        assert_eq!(
+            config.fetch_window_start(u32::MAX),
+            today - Duration::days(3)
+        );
+        assert_eq!(config.fetch_window_start(1), today - Duration::days(1));
+    }
 
     /// Schema version before the `normalize_activity_types` migration.
     const PREVIOUS_VERSION: usize = 3;
