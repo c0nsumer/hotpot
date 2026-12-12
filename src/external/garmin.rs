@@ -308,6 +308,60 @@ fn filter_new_activities(
         .collect()
 }
 
+/// Entry points for the fuzz targets in `fuzz/`. Only built by `cargo fuzz`.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    use super::*;
+
+    /// What a fetch does with the activity list and one downloaded archive,
+    /// without the network.
+    pub fn ingest(
+        db: &Database,
+        db_config: &db::Config,
+        list_json: &[u8],
+        zip_bytes: &[u8],
+    ) -> Result<()> {
+        let activities: Vec<GarminActivity> = serde_json::from_slice(list_json)?;
+        let known = {
+            let conn = db.connection()?;
+            activity::known_files(&conn)?
+        };
+        let file = extract_activity_file(zip_bytes);
+
+        for meta in filter_new_activities(activities, &known) {
+            let Ok((filename, bytes)) = &file else {
+                let _ = (meta.start_time(), meta.properties());
+                continue;
+            };
+            let Some((media_type, comp)) = activity::get_file_type(filename) else {
+                continue;
+            };
+            let Ok(Some(parsed)) = activity::read(Cursor::new(bytes.clone()), media_type, comp)
+            else {
+                continue;
+            };
+
+            let mut properties = parsed.properties;
+            properties.extend(meta.properties());
+            let raw = RawActivity {
+                start_time: meta.start_time().or(parsed.start_time),
+                title: meta.activity_name.or(parsed.title),
+                tracks: parsed.tracks,
+                properties,
+                point_times: parsed.point_times,
+            };
+            let mut conn = db.connection()?;
+            activity::upsert_unique(
+                &mut conn,
+                &format!("garmin:{}", meta.activity_id),
+                raw,
+                db_config,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

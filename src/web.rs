@@ -859,6 +859,31 @@ fn trace_request(res: &Response, latency: Duration, _span: &tracing::Span) {
     );
 }
 
+/// Entry points for the fuzz targets in `fuzz/`. Only built by `cargo fuzz`.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    use super::*;
+
+    /// A router with every route that needs no outside service.
+    pub fn router(db: Database) -> Router {
+        Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: true,
+                render: true,
+                fetch: false,
+                inspect: true,
+            },
+        }
+        .build_router(db)
+        .unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tower::ServiceExt;

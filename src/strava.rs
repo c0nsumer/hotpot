@@ -528,6 +528,19 @@ fn store_activity(
     })
 }
 
+/// Entry points for the fuzz targets in `fuzz/`. Only built by `cargo fuzz`.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    use super::*;
+
+    /// What the webhook does with an activity fetched from the API.
+    pub fn store_json(db: &Database, db_config: &db::Config, json: &[u8]) -> Result<()> {
+        let activity: SummaryActivity = serde_json::from_slice(json)?;
+        store_activity(db, db_config, activity)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
