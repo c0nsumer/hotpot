@@ -558,7 +558,18 @@
             layerRemoved = false;
         }
 
-        nodes.addLayer.addEventListener("click", () => createAddLayerModal(addLayer));
+        // The dialog waits on the server before it opens, so a second click
+        // in that time would open another
+        let addLayerOpening = false;
+        nodes.addLayer.addEventListener("click", async () => {
+            if (addLayerOpening) return;
+            addLayerOpening = true;
+            try {
+                await createAddLayerModal(addLayer);
+            } finally {
+                addLayerOpening = false;
+            }
+        });
         nodes.filterBuilder.addEventListener("click", () => {
             commitLayerInputs();
             createFilterModal(
