@@ -1163,6 +1163,10 @@ body {
 }
 
 .modal .drop-area {
+    code {
+        font-family: var(--font-mono);
+    }
+
     .__target {
         height: 10ch;
         border: 1px solid var(--border);
