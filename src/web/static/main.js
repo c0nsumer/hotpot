@@ -1494,7 +1494,13 @@ const newLayer = (props = {}) => ({
 // uses the same keys with N appended, eg: `filter2`. `layers` is how many
 // there are, and `layer` is the selected one.
 function layersFromParams(params, presets) {
-  const date = (value) => (/^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null);
+  // A date the date input can show: `2024-02-30` has the right shape but
+  // isn't one
+  const date = (value) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return parsed.toJSON()?.startsWith(value) ? value : null;
+  };
 
   const numbered = Object.keys(params)
     .map((key) => /^(?:before|after|filter|color|gradient|hide)([2-9])$/.exec(key))
