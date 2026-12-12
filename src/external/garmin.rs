@@ -14,9 +14,12 @@ use zip::ZipArchive;
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{check_status, unwrap_response};
+use crate::external::{base_url, check_status, unwrap_response};
 
 const BASE_URL: &str = "https://personal.connectapi.garmin.com";
+
+/// Overrides [`BASE_URL`], for tests.
+const BASE_URL_ENV: &str = "HOTPOT_GARMIN_URL";
 
 const PAGE_SIZE: usize = 100;
 
@@ -37,6 +40,7 @@ const SKIPPED_PROPERTIES: &[&str] = &[
 #[derive(Clone)]
 pub struct GarminAuth {
     api_key: String,
+    base_url: String,
 }
 
 impl GarminAuth {
@@ -45,7 +49,10 @@ impl GarminAuth {
             .ok()
             .filter(|it| !it.is_empty())?;
 
-        Some(Self { api_key })
+        Some(Self {
+            api_key,
+            base_url: base_url(BASE_URL_ENV, BASE_URL),
+        })
     }
 }
 
@@ -119,6 +126,7 @@ impl GarminActivity {
 pub struct GarminClient {
     http: reqwest::Client,
     access_token: String,
+    base_url: String,
 }
 
 impl GarminClient {
@@ -126,7 +134,8 @@ impl GarminClient {
         let http = reqwest::Client::new();
         let res = http
             .post(format!(
-                "{BASE_URL}/personalapitoken-service/personal-api/personal-api-key/token"
+                "{}/personalapitoken-service/personal-api/personal-api-key/token",
+                auth.base_url
             ))
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -142,7 +151,11 @@ impl GarminClient {
         // The response body is the bare JWT, not a JSON object.
         let access_token = res.text().await?.trim().to_string();
 
-        Ok(Self { http, access_token })
+        Ok(Self {
+            http,
+            access_token,
+            base_url: auth.base_url.clone(),
+        })
     }
 
     /// Exchange the API key for a token, then fetch. Returns the number added.
@@ -166,7 +179,8 @@ impl GarminClient {
             let res = self
                 .http
                 .get(format!(
-                    "{BASE_URL}/activitylist-service/activities/search/activities"
+                    "{}/activitylist-service/activities/search/activities",
+                    self.base_url
                 ))
                 .bearer_auth(&self.access_token)
                 .query(&[
@@ -191,7 +205,10 @@ impl GarminClient {
     pub async fn download_file(&self, id: u64) -> Result<(String, Vec<u8>)> {
         let res = self
             .http
-            .get(format!("{BASE_URL}/download-service/files/activity/{id}"))
+            .get(format!(
+                "{}/download-service/files/activity/{id}",
+                self.base_url
+            ))
             .bearer_auth(&self.access_token)
             .send()
             .await?;

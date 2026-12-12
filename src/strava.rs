@@ -16,9 +16,14 @@ use time::OffsetDateTime;
 use crate::activity;
 use crate::activity::{RawActivity, Upserted};
 use crate::db::{self, Database};
-use crate::external::unwrap_response;
+use crate::external::{base_url, unwrap_response};
 use crate::track_stats::METERS_PER_SEC_TO_KMH;
 use crate::web::AppState;
+
+const BASE_URL: &str = "https://www.strava.com";
+
+/// Overrides [`BASE_URL`], for tests.
+const BASE_URL_ENV: &str = "HOTPOT_STRAVA_URL";
 
 #[derive(Deserialize)]
 struct AuthToken {
@@ -161,6 +166,7 @@ pub struct StravaAuth {
     client_id: u64,
     client_secret: String,
     webhook_secret: String,
+    base_url: String,
 }
 
 impl StravaAuth {
@@ -184,6 +190,7 @@ impl StravaAuth {
             client_id,
             client_secret,
             webhook_secret,
+            base_url: base_url(BASE_URL_ENV, BASE_URL),
         })
     }
 }
@@ -198,7 +205,7 @@ impl<'a> StravaClient<'a> {
         let client = reqwest::Client::new();
 
         let res = client
-            .post("https://www.strava.com/oauth/token")
+            .post(format!("{}/oauth/token", self.auth.base_url))
             .json(&AuthTokenExchangeRequestBody {
                 client_id: self.auth.client_id,
                 client_secret: &self.auth.client_secret,
@@ -219,8 +226,8 @@ impl<'a> StravaClient<'a> {
 
         let res = client
             .get(format!(
-                "https://www.strava.com/api/v3/activities/{}",
-                activity_id
+                "{}/api/v3/activities/{}",
+                self.auth.base_url, activity_id
             ))
             .bearer_auth(&token.access_token)
             .send()
@@ -281,7 +288,7 @@ impl<'a> StravaClient<'a> {
         let client = reqwest::Client::new();
 
         let token = client
-            .post("https://www.strava.com/api/v3/oauth/token")
+            .post(format!("{}/api/v3/oauth/token", self.auth.base_url))
             .json(&AuthTokenRefreshRequestBody {
                 client_id: self.auth.client_id,
                 client_secret: &self.auth.client_secret,
@@ -317,13 +324,13 @@ async fn auth_redirect(
 ) -> impl IntoResponse {
     let strava = strava.expect("strava auth creds missing");
     let url = format!(
-        "https://www.strava.com/oauth/authorize\
+        "{}/oauth/authorize\
 ?client_id={}\
 &approval_prompt=force\
 &scope=activity:read_all\
 &response_type=code\
 &redirect_uri=http://{}/strava/auth/exchange_token",
-        strava.client_id, host,
+        strava.base_url, strava.client_id, host,
     );
 
     Redirect::to(&url)

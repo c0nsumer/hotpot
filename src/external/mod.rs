@@ -5,6 +5,17 @@ use anyhow::{Result, anyhow};
 use reqwest::Response;
 use serde::de::DeserializeOwned;
 
+/// The base URL of an external service: `default`, unless the environment
+/// variable `key` names another. The variables exist so that the tests can
+/// point a client at a local mock server. They are not meant for normal use.
+pub(crate) fn base_url(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .filter(|it| !it.is_empty())
+        .map(|it| it.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| default.to_string())
+}
+
 /// Pass a successful HTTP response through, or turn a non-2xx status into an
 /// error that includes the response body.
 pub(crate) async fn check_status(res: Response) -> Result<Response> {

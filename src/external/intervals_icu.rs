@@ -11,9 +11,12 @@ use time::{Date, OffsetDateTime};
 use crate::activity::{self, RawActivity, Upserted};
 use crate::date::YYYY_MM_DD;
 use crate::db::{self, Database};
-use crate::external::{check_status, unwrap_response};
+use crate::external::{base_url, check_status, unwrap_response};
 
 const BASE_URL: &str = "https://intervals.icu/api/v1";
+
+/// Overrides [`BASE_URL`], for tests.
+const BASE_URL_ENV: &str = "HOTPOT_INTERVALS_ICU_URL";
 
 /// HTTP Basic auth username
 const AUTH_USER_KEY: &str = "API_KEY";
@@ -21,6 +24,7 @@ const AUTH_USER_KEY: &str = "API_KEY";
 #[derive(Clone)]
 pub struct IntervalsIcuAuth {
     api_key: String,
+    base_url: String,
 }
 
 impl IntervalsIcuAuth {
@@ -29,7 +33,10 @@ impl IntervalsIcuAuth {
             .ok()
             .filter(|it| !it.is_empty())?;
 
-        Some(Self { api_key })
+        Some(Self {
+            api_key,
+            base_url: base_url(BASE_URL_ENV, BASE_URL),
+        })
     }
 }
 
@@ -126,6 +133,7 @@ impl IntervalsIcuActivity {
 pub struct IntervalsIcuClient {
     http: reqwest::Client,
     api_key: String,
+    base_url: String,
 }
 
 impl IntervalsIcuClient {
@@ -133,6 +141,7 @@ impl IntervalsIcuClient {
         Self {
             http: reqwest::Client::new(),
             api_key: auth.api_key.clone(),
+            base_url: auth.base_url.clone(),
         }
     }
 
@@ -142,7 +151,7 @@ impl IntervalsIcuClient {
 
         let res = self
             .http
-            .get(format!("{BASE_URL}/athlete/0/activities"))
+            .get(format!("{}/athlete/0/activities", self.base_url))
             .basic_auth(AUTH_USER_KEY, Some(&self.api_key))
             .query(&[
                 ("oldest", oldest.as_str()),
@@ -158,7 +167,7 @@ impl IntervalsIcuClient {
     pub async fn get_activity_metadata(&self, id: &str) -> Result<IntervalsIcuActivity> {
         let res = self
             .http
-            .get(format!("{BASE_URL}/activity/{id}"))
+            .get(format!("{}/activity/{id}", self.base_url))
             .basic_auth(AUTH_USER_KEY, Some(&self.api_key))
             .send()
             .await?;
@@ -170,7 +179,7 @@ impl IntervalsIcuClient {
     pub async fn download_file(&self, id: &str) -> Result<(String, Vec<u8>)> {
         let res = self
             .http
-            .get(format!("{BASE_URL}/activity/{id}/file"))
+            .get(format!("{}/activity/{id}/file", self.base_url))
             .basic_auth(AUTH_USER_KEY, Some(&self.api_key))
             .send()
             .await?;
