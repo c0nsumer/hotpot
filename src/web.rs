@@ -778,10 +778,9 @@ fn store_upload(
 
         let activity_id = activity::track_key(&file_key, index);
 
-        match db
-            .connection()
-            .and_then(|mut conn| activity::upsert_unique(&mut conn, &activity_id, activity, db_config))
-        {
+        match db.connection().and_then(|mut conn| {
+            activity::upsert_unique(&mut conn, &activity_id, activity, db_config)
+        }) {
             Ok(activity::Upserted::Duplicate { of, .. }) => {
                 tracing::info!(
                     file = activity_id,
