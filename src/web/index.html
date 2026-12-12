@@ -425,6 +425,21 @@
                 ]);
             });
 
+        // MapLibre throws on a position in the hash with a latitude it
+        // can't use, which would stop the page here. Take such a position
+        // out of the hash first.
+        const mapPosition = window.location.hash
+            .slice(1)
+            .split("&")
+            .find((p) => p.startsWith("map="));
+        if (mapPosition && !(Math.abs(mapPosition.split("/")[1]) <= 90)) {
+            window.history.replaceState(
+                null,
+                "",
+                window.location.hash.replace(mapPosition, "").replace("#&", "#"),
+            );
+        }
+
         let styleFromOptions = false;
         const map = new maplibregl.Map({
             container: "map",
