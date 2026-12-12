@@ -309,6 +309,20 @@ struct StyleParams {
     color: Option<String>,
     #[serde(default)]
     gradient: Option<LinearGradient>,
+    /// What to answer for a tile with nothing in it. The default is a 204
+    /// with no body.
+    #[serde(default)]
+    empty: Option<EmptyTile>,
+}
+
+/// An answer for a tile with nothing in it, for clients which don't take a
+/// 204 as "nothing here". JOSM shows such a tile as still loading, and iD as
+/// failed.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum EmptyTile {
+    /// A 200 with a fully transparent PNG of the tile's size.
+    Png,
 }
 
 impl StyleParams {
@@ -566,6 +580,17 @@ async fn render_tile(
                     .body(raster.encode_png(gradient))?
                     .into_parts()
                     .into_response()),
+                None if style.empty == Some(EmptyTile::Png) => {
+                    Ok(cached_response(StatusCode::OK, &etag)
+                        .header(header::CONTENT_TYPE, "image/png")
+                        .body(raster::encode_empty_png(
+                            y_param.tile_size,
+                            y_param.tile_size,
+                            gradient,
+                        ))?
+                        .into_parts()
+                        .into_response())
+                }
                 None => Ok(cached_response(StatusCode::NO_CONTENT, &etag)
                     .body(Body::empty())
                     .unwrap()
@@ -1153,6 +1178,67 @@ mod tests {
 
         let etag2 = response.headers().get(header::ETAG).unwrap().clone();
         assert_ne!(etag, etag2);
+    }
+
+    #[tokio::test]
+    async fn test_empty_tile_as_png() {
+        let router = Config {
+            cors: false,
+            upload_token: None,
+            routes: RouteConfig {
+                tiles: true,
+                strava_webhook: false,
+                strava_auth: false,
+                upload: false,
+                render: false,
+                fetch: false,
+                inspect: false,
+            },
+        }
+        .build_router(Database::memory().expect("db create"))
+        .unwrap();
+
+        let get = async |uri: &str| {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            router.clone().oneshot(request).await.unwrap()
+        };
+
+        // Nothing is stored, so every tile is empty.
+        assert_eq!(get("/tile/2/1/1").await.status(), StatusCode::NO_CONTENT);
+
+        for (uri, width) in [
+            ("/tile/2/1/1?empty=png", 512),
+            ("/tile/2/1/1@small?empty=png&color=blue-red", 256),
+        ] {
+            let response = get(uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            assert!(response.headers().contains_key(header::ETAG));
+
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(&body[..]))
+                .read_info()
+                .unwrap();
+            assert_eq!(reader.info().width, width, "{uri}");
+            assert_eq!(reader.info().height, width, "{uri}");
+
+            // Every pixel is palette entry 0, which is fully transparent.
+            assert_eq!(reader.info().trns.as_ref().unwrap()[0], 0);
+            let mut pixels = vec![0; (width * width) as usize];
+            reader.next_frame(&mut pixels).unwrap();
+            assert!(pixels.iter().all(|px| *px == 0), "{uri}");
+        }
+
+        // Still an error for anything else that's wrong with the request.
+        for uri in ["/tile/2/1/1?empty=gif", "/tile/2/4/0?empty=png"] {
+            assert_eq!(get(uri).await.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+        assert_eq!(
+            get("/tile/17/1/1?empty=png").await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
