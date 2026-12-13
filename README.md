@@ -12,7 +12,7 @@ data, tiles render in a few milliseconds.
 
 [XYZ tiles]: https://en.wikipedia.org/wiki/Tiled_web_map
 
-## Work-In-Progress Note
+## Work-In-Progress Note from [@c0nsumer](https://github.com/c0nsumer)
 
 This fork was created to begin working through some AI-heavy changes to build my personal flavor of hotpot. The branches are each general feature type that I'm working on, which as of late on the evening of 2027-Dec-12 are rapidly deviating from the original project.
 
